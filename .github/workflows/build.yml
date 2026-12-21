@@ -136,7 +136,13 @@ jobs:
             meson ninja-build gcc g++ libdrm-dev libva-dev libelf-dev \
             libexpat1-dev llvm python3-mako python3-setuptools pkg-config
       - name: Clone Mesa pinned version
-        run: git clone --depth 1 --branch "mesa-$MESA_VERSION" https://gitlab.com/mesa/mesa.git build/mesa
+        run: |
+          git clone --depth 1 --branch "mesa-$MESA_VERSION" https://gitlab.com/mesa/mesa.git build/mesa || {
+            echo "git clone failed, falling back to release tarball"
+            curl -fsSL -o /tmp/mesa.tar.xz "https://archive.mesa3d.org/mesa-$MESA_VERSION.tar.xz"
+            mkdir -p build/mesa && tar -xf /tmp/mesa.tar.xz -C build/mesa --strip-components=1
+          }
+          test -f build/mesa/meson.build
       - name: Build radeonsi VA driver
         run: |
           meson setup build/mesa-build build/mesa \
@@ -179,7 +185,10 @@ jobs:
           echo "ANDROID_NDK_HOME=/tmp/android-ndk-r26c" >> "$GITHUB_ENV"
       - name: Clone Mesa and AOSP libva
         run: |
-          git clone --depth 1 --branch "mesa-$MESA_VERSION" https://gitlab.com/mesa/mesa.git build/mesa
+          git clone --depth 1 --branch "mesa-$MESA_VERSION" https://gitlab.com/mesa/mesa.git build/mesa || {
+            curl -fsSL -o /tmp/mesa.tar.xz "https://archive.mesa3d.org/mesa-$MESA_VERSION.tar.xz"
+            mkdir -p build/mesa && tar -xf /tmp/mesa.tar.xz -C build/mesa --strip-components=1
+          }
           git clone --depth 1 -b android13-release https://android.googlesource.com/platform/external/libva build/libva-src || \
             git clone --depth 1 https://android.googlesource.com/platform/external/libva build/libva-src
       - name: Attempt Android VA build
@@ -220,6 +229,8 @@ jobs:
             busybox-static file unzip curl
           python3 --version; clang --version | head -1
       - name: Download OpenOrbis toolchain (latest Linux asset)
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p build/toolchain
           asset=$(gh api repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest \
