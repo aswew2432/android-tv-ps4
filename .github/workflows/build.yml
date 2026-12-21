@@ -141,6 +141,17 @@ jobs:
             libgbm-dev libegl-dev libx11-dev libxcb1-dev libxcb-dri3-dev \
             libxcb-present-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-sync-dev \
             libxshmfence-dev libwayland-dev wayland-protocols
+      - name: Build libdrm >= 2.4.122 (Ubuntu 24.04 ships 2.4.120)
+        run: |
+          pkg-config --modversion libdrm || true
+          curl -fsSL -o /tmp/libdrm.tar.xz https://dri.freedesktop.org/libdrm/libdrm-2.4.124.tar.xz
+          tar -xf /tmp/libdrm.tar.xz -C /tmp
+          meson setup /tmp/libdrm-build /tmp/libdrm-2.4.124 \
+            -Dintel=disabled -Dradeon=enabled -Damdgpu=enabled \
+            -Dnouveau=disabled -Dvmwgfx=disabled -Dtests=false
+          ninja -C /tmp/libdrm-build
+          sudo ninja -C /tmp/libdrm-build install
+          pkg-config --modversion libdrm
       - name: Clone Mesa pinned version
         run: |
           git clone --depth 1 --branch "mesa-$MESA_VERSION" https://gitlab.com/mesa/mesa.git build/mesa || {
@@ -170,6 +181,17 @@ jobs:
           mkdir -p build/vaapi-host
           find build/mesa-build -name '*drv_video.so' -exec cp {} build/vaapi-host/ \;
           ls -l build/vaapi-host
+      - name: Surface meson errors (diagnostics)
+        if: failure()
+        run: |
+          log=build/mesa-build/meson-logs/meson-log.txt
+          if [ -f "$log" ]; then
+            grep -n "^ERROR" "$log" | head -n 20 | while IFS= read -r l; do echo "::error::MESON-ERR: $l"; done
+            tail -n 30 "$log" | while IFS= read -r l; do echo "::error::MESON: $l"; done
+          else
+            echo "::error::MESON: no meson-log.txt found; ls build:"
+            ls -R build 2>/dev/null | head -n 50 | while IFS= read -r l; do echo "::error::LS: $l"; done
+          fi
       - name: Fail if no VA driver
         run: |
           ls build/vaapi-host/*drv_video.so || { echo "FAIL: no radeonsi_drv_video.so built"; exit 1; }
@@ -266,18 +288,28 @@ jobs:
           git -C build/deps/payload-sdk checkout --detach b7326416c23ce14639e9180a24093bdc5eedb579
       - name: Download and verify base package
         run: |
-          curl -fsSL -o build/base.pkg "$PKG_URL"
-          if ! echo "$PKG_SHA256  build/base.pkg" | sha256sum -c - >/dev/null 2>&1; then
-            echo "Direct download did not match the pinned hash; if this is a MediaFire page, extracting the direct link and retrying (hash still enforced)..."
-            direct=$(grep -oE 'https://download[0-9]*\.mediafire\.com/[^" ]+' build/base.pkg | head -1 || true)
-            [ -n "$direct" ] || direct=$(grep -oE 'https://[^" ]*\.mediafire\.com/[^" ]+' build/base.pkg | head -1 || true)
-            if [ -n "$direct" ]; then
-              echo "Direct link found, downloading..."
-              curl -fsSL -o build/base.pkg "$direct"
-            fi
-          fi
+          UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+          touch /tmp/mf.cookies
+          diag() { echo "::error::PKGDL: $*"; }
+          direct=""
+          case "$PKG_URL" in
+            *mediafire.com/file/*)
+              code=$(curl -sSL -A "$UA" -c /tmp/mf.cookies -o /tmp/mf.html -w "%{http_code}" "$PKG_URL" || echo CURLERR)
+              diag "mediafire page http=$code bytes=$(stat -c %s /tmp/mf.html 2>/dev/null || echo none)"
+              direct=$(grep -oE 'https://download[0-9]+\.mediafire\.com/[^"<> ]+' /tmp/mf.html | head -1 || true)
+              if [ -z "$direct" ]; then
+                direct=$(grep -oE 'https://[a-z0-9.-]*mediafire\.com/[^"<> ]+\.pkg' /tmp/mf.html | head -1 || true)
+              fi
+              ;;
+            *)
+              direct="$PKG_URL"
+              ;;
+          esac
+          diag "direct link: ${direct:-NONE}"
+          [ -n "$direct" ] || { diag "FAIL: no direct link extracted (set repo variable PKG_URL to a direct download URL)"; exit 1; }
+          curl -fL --retry 3 --retry-delay 5 -A "$UA" -b /tmp/mf.cookies -o build/base.pkg "$direct" || { diag "FAIL: direct download failed rc=$?"; exit 1; }
           size=$(stat -c %s build/base.pkg)
-          [ "$size" = "$PKG_SIZE" ] || { echo "FAIL: base pkg size $size != $PKG_SIZE (set vars.PKG_URL to a direct download URL)"; exit 1; }
+          [ "$size" = "$PKG_SIZE" ] || { diag "FAIL: size $size != $PKG_SIZE sha=$(sha256sum build/base.pkg | cut -d' ' -f1)"; exit 1; }
           echo "$PKG_SHA256  build/base.pkg" | sha256sum -c -
       - name: Extract assets with PkgTool.Core
         run: |
