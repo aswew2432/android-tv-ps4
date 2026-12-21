@@ -137,7 +137,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             meson ninja-build gcc g++ libdrm-dev libva-dev libelf-dev \
-            libexpat1-dev llvm python3-mako python3-setuptools pkg-config
+            libexpat1-dev llvm python3-mako python3-setuptools pkg-config \
+            libgbm-dev libegl-dev libx11-dev libxcb1-dev libxcb-dri3-dev \
+            libxcb-present-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-sync-dev \
+            libxshmfence-dev libwayland-dev wayland-protocols
       - name: Clone Mesa pinned version
         run: |
           git clone --depth 1 --branch "mesa-$MESA_VERSION" https://gitlab.com/mesa/mesa.git build/mesa || {
@@ -151,9 +154,7 @@ jobs:
           meson setup build/mesa-build build/mesa \
             -Dgallium-drivers=radeonsi \
             -Dgallium-va=enabled \
-            -Dvulkan-drivers= \
-            -Dplatforms=drm \
-            -Dopengl=false -Degl=disabled -Dgbm=disabled -Dglx=disabled
+            -Dvulkan-drivers=
           ninja -C build/mesa-build src/gallium/drivers/radeonsi/libmesa_radeonsi.la 2>/dev/null || \
             ninja -C build/mesa-build
           mkdir -p build/vaapi-host
@@ -237,8 +238,8 @@ jobs:
         run: |
           mkdir -p build/toolchain
           asset=$(gh api repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest \
-            --jq '[.assets[] | select(.name | test("linux"; "i"))][0].url')
-          [ -n "$asset" ] && [ "$asset" != "null" ] || { echo "FAIL: no Linux toolchain asset found on latest OpenOrbis release"; exit 1; }
+            --jq '[.assets[] | select(.name | test("\\.(tar\\.gz|tar\\.xz|zip)$"))][0].url')
+          [ -n "$asset" ] && [ "$asset" != "null" ] || { echo "FAIL: no toolchain archive asset found on latest OpenOrbis release"; exit 1; }
           echo "Toolchain asset: $asset"
           curl -fsSL -H "Accept: application/octet-stream" -o build/toolchain/pkg.zip "$asset"
           unzip -q build/toolchain/pkg.zip -d build/toolchain/unpacked || tar -xf build/toolchain/pkg.zip -C build/toolchain/unpacked
