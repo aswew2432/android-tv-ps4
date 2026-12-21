@@ -373,36 +373,62 @@ jobs:
       - name: Extract assets with PkgTool.Core
         run: |
           set -uo pipefail
+          note() { echo "::error::PKGTOOL: $*"; }
           export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 DOTNET_ROLL_FORWARD=Major
-          # OpenOrbis ships LibOrbisPkg's PkgTool.Core; layout/executability varies by
-          # release (self-contained apphost vs framework-dependent dll), so probe both.
-          PT=$(find build/toolchain -type f -name 'PkgTool.Core' | head -1)
-          [ -n "$PT" ] || PT=$(find build/toolchain -type f -name 'PkgTool.Core.dll' | head -1)
-          [ -n "$PT" ] || { echo "::error::PKGTOOL: no PkgTool.Core file in toolchain"; find build/toolchain -maxdepth 5 | head -n 40; exit 1; }
-          chmod +x "$PT" 2>/dev/null || true
-          echo "PKGTOOL: $PT"
-          file "$PT" || true
-          ls -l "$PT" || true
-          pkgtool() {
-            if [ "${PT##*.}" = dll ]; then dotnet "$PT" "$@"; return $?; fi
-            "$PT" "$@" > /tmp/pkgtool.log 2>&1
-            rc=$?
-            cat /tmp/pkgtool.log
-            if [ $rc -ne 0 ] && grep -qiE 'exec format|cannot execute|Permission denied|no such file|install .NET|dotnet' /tmp/pkgtool.log; then
-              dll="$(dirname "$PT")/PkgTool.Core.dll"
-              if [ -f "$dll" ]; then
-                echo "PKGTOOL: falling back to dotnet $dll"
-                dotnet "$dll" "$@" && return 0
-                rc=$?
+          file build/base.pkg || true
+          ls -l build/base.pkg
+          # Candidate 1: whatever the OpenOrbis tarball shipped (layout varies:
+          # self-contained apphost, framework-dependent apphost, or a folder).
+          find build/toolchain -name 'PkgTool.Core*' | head -n 20 > /tmp/cands.txt
+          while IFS= read -r l; do note "toolchain candidate: $l"; done < /tmp/cands.txt
+          # Candidate 2: LibOrbisPkg publishes a linux-x64 zip; fetch it as a
+          # fallback so a packaging quirk upstream cannot block the release.
+          mkdir -p build/pkgtool
+          if curl -fsSL -o /tmp/pkgtool.zip \
+               "https://github.com/maxton/LibOrbisPkg/releases/latest/download/PkgTool.Core-linux-x64-0.2.231.zip"; then
+            unzip -o -q /tmp/pkgtool.zip -d build/pkgtool && find build/pkgtool -maxdepth 2 | head -n 20 | while IFS= read -r l; do note "liborbispkg candidate: $l"; done
+          else
+            note "LibOrbisPkg fallback download unavailable"
+          fi
+          chmod -R +x build/pkgtool build/toolchain 2>/dev/null || true
+
+          # Build a list of runnable candidates (files only; a directory named
+          # PkgTool.Core would exec as 126, which is the bug this guards against).
+          cands=()
+          while IFS= read -r p; do cands+=("$p"); done < <(find build/toolchain build/pkgtool -type f \( -name 'PkgTool.Core' -o -name 'PkgTool.Core.dll' \) | sort -u)
+          [ ${#cands[@]} -gt 0 ] || { note "no PkgTool.Core file found anywhere"; find build -maxdepth 3 | head -n 40 | while IFS= read -r l; do note "tree: $l"; done; exit 1; }
+
+          extract() {
+            local pt="$1" rc=0 dll
+            echo "--- trying $pt"
+            if [ "${pt##*.}" = dll ]; then
+              dotnet "$pt" pkg_extract build/base.pkg build/extracted > /tmp/pkgtool.log 2>&1 || rc=$?
+            else
+              "$pt" pkg_extract build/base.pkg build/extracted > /tmp/pkgtool.log 2>&1 || rc=$?
+              dll="$(dirname "$pt")/PkgTool.Core.dll"
+              if [ $rc -ne 0 ] && [ -f "$dll" ] && command -v dotnet >/dev/null 2>&1; then
+                echo "--- apphost failed ($rc); retrying via dotnet $dll"
+                dotnet "$dll" pkg_extract build/base.pkg build/extracted > /tmp/pkgtool.log 2>&1 || rc=$?
               fi
-              echo "::error::PKGTOOL: could not run $PT (rc=$rc); $(head -n 3 /tmp/pkgtool.log | tr '\n' ' ')"
-              ls -l "$(dirname "$PT")" | head -n 20
             fi
-            return $rc
+            if [ $rc -ne 0 ]; then
+              note "$pt failed rc=$rc; output: $(head -n 3 /tmp/pkgtool.log 2>/dev/null | tr '\\n' ' ' | cut -c1-300)"
+              return $rc
+            fi
+            echo "--- $pt OK"
+            return 0
           }
-          pkgtool pkg_extract build/base.pkg build/extracted
+
+          ok=0
+          for pt in "${cands[@]}"; do
+            rm -rf build/extracted
+            if extract "$pt"; then ok=1; echo "PKGTOOL: used $pt"; break; fi
+          done
+          [ $ok -eq 1 ] || { note "every PkgTool.Core candidate failed"; exit 1; }
+
+          head -n 3 /tmp/pkgtool.log
           ASSETS=$(dirname "$(find build/extracted -name system.sfs | head -1)")
-          [ -n "$ASSETS" ] && [ -f "$ASSETS/bzImage" ] || { echo "FAIL: extracted assets not found"; exit 1; }
+          [ -n "$ASSETS" ] && [ -f "$ASSETS/bzImage" ] || { note "extracted assets not found (no bzImage beside system.sfs)"; find build/extracted -maxdepth 4 | head -n 30 | while IFS= read -r l; do note "tree: $l"; done; exit 1; }
           echo "ASSETS=$ASSETS" >> "$GITHUB_ENV"
           ls "$ASSETS"
       - name: Assemble runtime additions (firmware + base files)
