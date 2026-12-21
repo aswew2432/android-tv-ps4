@@ -1,0 +1,177 @@
+PS4 Liverpool UVD probe: gated, fail-soft UVD enablement for hardware decode tests.
+
+Why: Liverpool (fat/Slim) has a UVD 4.2 decoder block in silicon, but the
+PS4 amdgpu fork never registers the UVD IP block (see the known-good boot
+log: cik_common, gmc_v7_0, cik_ih, dce_v8_0, gfx_v7_0, cik_sdma only), so
+Mesa VA-API has no decoder to open. This patch registers uvd_v4_2 for
+CHIP_LIVERPOOL only when BOTH conditions hold:
+  1. kernel command line amdgpu.ps4_uvd=1 (default off), and
+  2. the publicly distributed amdgpu/bonaire_uvd.bin firmware (from
+     linux-firmware, redistributable) is present in /lib/firmware.
+If either is missing, boot is byte-for-byte the current behaviour.
+If the firmware fails to load after the gate passes, amdgpu_uvd_sw_init
+marks the instance harvested and returns success so GPU init continues
+and Android falls back to software decoding instead of a black screen.
+
+Liverpool only. Gladius (PS4 Pro) is deliberately NOT enabled here: its
+UVD firmware/init sequence is unverified in this tree (VERIFY on hardware
+before adding a case). VCE (encode) is out of scope for playback.
+
+NOT console-verified. Step 1 (tools/hwdecode/check-hwdecode.sh on plain
+PS4 Linux) must pass before amdgpu.ps4_uvd=1 is added to production
+bootargs. The cik.c Liverpool-case hunk is written against the
+commented-out uvd line that every public PS4 fork carries in that case
+(e.g. ps4boot/ps4-linux cik.c); CI applies it to the pinned fork tree and
+fails loudly if the context has drifted.
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
+@@ -262,7 +262,8 @@ int amdgpu_bad_page_threshold = -1;
+ struct amdgpu_watchdog_timer amdgpu_watchdog_timer = {
+ 	.timeout_fatal_disable = false,
+ 	.period = 0x0, /* default to 0x0 (timeout disable) */
+ };
++bool amdgpu_ps4_uvd;
+ 
+ /**
+  * DOC: vramlimit (int)
+@@ -266,5 +267,15 @@ struct amdgpu_watchdog_timer amdgpu_watchdog_timer = {
+  * DOC: vramlimit (int)
+  * Restrict the total amount of VRAM in MiB for testing.  The default is 0 (Use full VRAM).
+  */
++/**
++ * DOC: ps4_uvd (bool)
++ * Enable the experimental PS4 Liverpool UVD probe. Default is disabled.
++ * When enabled, amdgpu registers the UVD IP block on Liverpool only if
++ * the public amdgpu/bonaire_uvd.bin firmware is present; any UVD failure
++ * falls back to software video decoding. See docs/HWDECODE.md.
++ */
++MODULE_PARM_DESC(ps4_uvd, "Enable experimental PS4 Liverpool UVD probe (default: disabled)");
++module_param_named(ps4_uvd, amdgpu_ps4_uvd, bool, 0444);
++
+ MODULE_PARM_DESC(vramlimit, "Restrict VRAM for testing, in megabytes");
+ module_param_named(vramlimit, amdgpu_vram_limit, int, 0600);
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu.h b/drivers/gpu/drm/amd/amdgpu/amdgpu.h
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu.h
+@@ -161,5 +161,6 @@ struct amdgpu_mgpu_info {
+  */
+ extern int amdgpu_modeset;
+ extern unsigned int amdgpu_vram_limit;
++extern bool amdgpu_ps4_uvd;
+ extern int amdgpu_vis_vram_limit;
+ extern int amdgpu_gart_size;
+ extern int amdgpu_gtt_size;
+diff --git a/drivers/gpu/drm/amd/amdgpu/cik.c b/drivers/gpu/drm/amd/amdgpu/cik.c
+--- a/drivers/gpu/drm/amd/amdgpu/cik.c
++++ b/drivers/gpu/drm/amd/amdgpu/cik.c
+@@ -2192,6 +2192,25 @@ static const struct amdgpu_ip_block_version cik_common_ip_block =
+ 	.funcs = &cik_common_ip_funcs,
+ };
+ 
++/*
++ * PS4 Liverpool UVD probe gate (see docs/HWDECODE.md): the UVD block is
++ * registered only when amdgpu.ps4_uvd=1 AND the public
++ * amdgpu/bonaire_uvd.bin firmware (linux-firmware, redistributable) is
++ * present. request_firmware_direct() never falls back to the usermode
++ * helper, so a missing file fails fast instead of stalling boot.
++ */
++static bool ps4_uvd_firmware_present(struct amdgpu_device *adev)
++{
++	const struct firmware *fw = NULL;
++	bool present = false;
++
++	if (!request_firmware_direct(&fw, "amdgpu/bonaire_uvd.bin", adev->dev) && fw) {
++		present = true;
++		release_firmware(fw);
++	}
++	return present;
++}
++
+ int cik_set_ip_blocks(struct amdgpu_device *adev)
+ {
+ 	switch (adev->asic_type) {
+@@ -2450,5 +2468,6 @@ int cik_set_ip_blocks(struct amdgpu_device *adev)
+ 		amdgpu_device_ip_block_add(adev, &cik_sdma_ip_block);
+-		/*amdgpu_device_ip_block_add(adev, &uvd_v4_2_ip_block)*/;
++		if (amdgpu_ps4_uvd && ps4_uvd_firmware_present(adev))
++			amdgpu_device_ip_block_add(adev, &uvd_v4_2_ip_block);
+ 		/*amdgpu_device_ip_block_add(adev, &vce_v2_0_ip_block)*/;
+ 		break;
+ 	case CHIP_GLADIUS:
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_uvd.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_uvd.c
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_uvd.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_uvd.c
+@@ -208,7 +208,11 @@ int amdgpu_uvd_sw_init(struct amdgpu_device *adev)
+ #ifdef CONFIG_DRM_AMDGPU_CIK
+ 	case CHIP_BONAIRE:
+ 		fw_name = FIRMWARE_BONAIRE;
+ 		break;
++	case CHIP_LIVERPOOL:
++		/* PS4 Liverpool UVD 4.2 probe: public Bonaire firmware (VERIFY on hardware). */
++		fw_name = FIRMWARE_BONAIRE;
++		break;
+ 	case CHIP_KABINI:
+ 		fw_name = FIRMWARE_KABINI;
+ 		break;
+@@ -263,8 +267,14 @@ int amdgpu_uvd_sw_init(struct amdgpu_device *adev)
+ 	r = amdgpu_ucode_request(adev, &adev->uvd.fw, AMDGPU_UCODE_REQUIRED, "%s", fw_name);
+ 	if (r) {
+ 		dev_err(adev->dev, "amdgpu_uvd: Can't validate firmware \"%s\"\n",
+ 			fw_name);
+ 		amdgpu_ucode_release(&adev->uvd.fw);
++		if (adev->asic_type == CHIP_LIVERPOOL) {
++			/* Fail soft: boot continues with software decoding. */
++			dev_warn(adev->dev, "PS4 UVD probe: firmware unavailable, continuing without UVD\n");
++			adev->uvd.harvest_config |= 1;
++			return 0;
++		}
+ 		return r;
+ 	}
+ 
+@@ -368,8 +378,15 @@ int amdgpu_uvd_sw_fini(struct amdgpu_device *adev)
+ 	return 0;
+ }
+ 
+ int amdgpu_uvd_sw_fini(struct amdgpu_device *adev)
+ {
++	/* PS4 UVD probe fail-soft path: nothing was ever allocated. */
++	if (adev->asic_type == CHIP_LIVERPOOL &&
++	    (adev->uvd.harvest_config & 1) && !adev->uvd.ib_bo) {
++		amdgpu_ucode_release(&adev->uvd.fw);
++		return 0;
++	}
++
+ 	void *addr = amdgpu_bo_kptr(adev->uvd.ib_bo);
+ 	int i, j;
+ 
+diff --git a/drivers/gpu/drm/amd/amdgpu/uvd_v4_2.c b/drivers/gpu/drm/amd/amdgpu/uvd_v4_2.c
+--- a/drivers/gpu/drm/amd/amdgpu/uvd_v4_2.c
++++ b/drivers/gpu/drm/amd/amdgpu/uvd_v4_2.c
+@@ -112,7 +112,12 @@ static int uvd_v4_2_sw_init(struct amdgpu_ip_block *ip_block)
+ 	r = amdgpu_uvd_sw_init(adev);
+ 	if (r)
+ 		return r;
+ 
++	/* PS4 UVD probe fail-soft: harvested instance, no ring to init. */
++	if (adev->asic_type == CHIP_LIVERPOOL &&
++	    (adev->uvd.harvest_config & 1))
++		return 0;
++
+ 	ring = &adev->uvd.inst->ring;
+ 	sprintf(ring->name, "uvd");
+ 	r = amdgpu_ring_init(adev, ring, 512, &adev->uvd.inst->irq, 0,
+@@ -154,6 +159,11 @@ static int uvd_v4_2_hw_init(struct amdgpu_ip_block *ip_block)
+ 	struct amdgpu_ring *ring = &adev->uvd.inst->ring;
+ 	uint32_t tmp;
+ 	int r;
+ 
++	/* PS4 UVD probe fail-soft: never test a harvested instance. */
++	if (adev->asic_type == CHIP_LIVERPOOL &&
++	    (adev->uvd.harvest_config & 1))
++		return 0;
++
+ 	uvd_v4_2_enable_mgcg(adev, true);
+ 	amdgpu_asic_set_uvd_clocks(adev, 10000, 10000);
+ 

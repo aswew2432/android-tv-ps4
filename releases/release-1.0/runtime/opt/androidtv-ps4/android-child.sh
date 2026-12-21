@@ -22,6 +22,17 @@ for name in binder hwbinder vndbinder; do
     ln -s binderfs/$name /android/dev/$name
     chmod 666 /android/dev/binderfs/$name
 done
+# DRM nodes for the graphics and VA-API media paths. Android's ueventd
+# normally creates these; create the PS4 single-GPU nodes explicitly so
+# the codec service sees renderD128 even if uevent ordering races (see
+# docs/HWDECODE.md). Only created when the host node exists.
+if [ -e /dev/dri/renderD128 ]; then
+    mkdir -p /android/dev/dri
+    for entry in 'card0 0' 'renderD128 128'; do
+        set -- $entry
+        [ -e /android/dev/dri/$1 ] || mknod -m 666 /android/dev/dri/$1 c 226 $2
+    done
+fi
 if grep -q ' /mnt/android-persistent ' /proc/mounts; then
     mkdir -p /mnt/android-persistent/data
     chmod 0771 /mnt/android-persistent/data

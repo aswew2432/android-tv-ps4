@@ -15,7 +15,7 @@ Known work after 1.1, with what's already known about each item. Nothing here ha
 
 ## Video and graphics
 
-**Hardware video decoding.** Drawing is GPU-accelerated through Mesa (OpenGL ES 3.2 with radeonsi, Vulkan 1.1 with RADV), but every video decoder Android has here is software (`c2.android.*`, `c2.ffmpeg.*`), so decoding runs on the CPU. The PS4's GPU has a dedicated decoder block (AMD UVD) that Linux and Mesa can drive on this GPU generation. Wiring it into the FFmpeg decoders through VA-API is the biggest playback upgrade available, especially for 4K.
+**Hardware video decoding.** Drawing is GPU-accelerated through Mesa (OpenGL ES 3.2 with radeonsi, Vulkan 1.1 with RADV), but every video decoder Android has here is software (`c2.android.*`, `c2.ffmpeg.*`), so decoding runs on the CPU. A gated, fail-soft Liverpool UVD probe now exists (kernel patch, public firmware, proof scripts and CI in [HWDECODE](HWDECODE.md)). It is **off by default** and still needs the on-console Step 1 proof (does Liverpool accept the public Bonaire UVD firmware and decode H.264 frame-exact through VA-API?) before it can be enabled in production bootargs. Liverpool has no HEVC/VP9/AV1 decoder in silicon, so the gain is H.264 playback; HEVC would need a Pro-specific effort or server-side H.264 transcodes.
 
 **Newer Mesa.** The build uses Mesa 24.0.8. A newer release may bring performance and fixes, but it means rebuilding the graphics libraries and re-checking the Liverpool and Gladius raster fixes (`runtime-source/patch-mesa-raster.py`).
 

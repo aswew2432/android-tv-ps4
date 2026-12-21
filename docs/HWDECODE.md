@@ -1,0 +1,194 @@
+# Hardware video decoding (Liverpool UVD)
+
+Status: **implemented behind safety gates, not yet console-verified.**
+Nothing in this feature is enabled by default. The stock boot path is
+unchanged until Step 1 passes on real hardware (see below).
+
+## Verdict in one paragraph
+
+Liverpool (fat/Slim) has a UVD 4.2 decoder block. It can plausibly
+hardware-decode **H.264** only — the silicon has no HEVC, VP9 or AV1
+decoder, so 4K HEVC and most YouTube playback stay on the CPU on
+fat/Slim consoles no matter what software does. Gladius (PS4 Pro) may
+have a Polaris-derived HEVC decoder, but that is unverified in this
+kernel tree and is **not** enabled here. The kernel in this project
+never registers the UVD block today (the known-good boot log in
+[reference-logs](reference-logs/fat-aeolia-gpu.txt) lists only
+`cik_common, gmc_v7_0, cik_ih, dce_v8_0, gfx_v7_0, cik_sdma`), the
+loader never extracts UVD firmware, and the shipped Android image's
+VA-API libraries have not been inventoried on a console yet. Two
+external data points matter and both are treated as hypotheses to
+verify, not as proof for this tree:
+
+- A community experiment (`meerzulee/linux-psx`,
+  `experiments/ps4-uvd-driver`) reports frame-exact FFmpeg/VA-API H.264
+  decode on Liverpool, but only with a custom experimental UVD runtime
+  backend on a 7.2.11-psx kernel, an external `amdgpu/liverpool_uvd.bin`,
+  and restrictions (no reset/suspend/unload after entry). That code is
+  **not** ported here.
+- The Strawberry kernel 7.3.x claims UVD/VCE hardware decode. This
+  project pins its own 6.15.4 kernel; moving kernels is a separate
+  decision, not part of this change.
+
+## How the chain must work
+
+```
+Android app (MediaCodec / Codec2 c2.ffmpeg.*)
+  -> Android-x86 FFmpeg Codec2 service (already in the image,
+     copy-back mode: debug.ffmpeg-codec2.hwaccel.drm=0)
+  -> libva + Mesa radeonsi VA driver (radeonsi_drv_video.so)
+  -> /dev/dri/renderD128 (created in android-child.sh)
+  -> amdgpu kernel UVD ring (uvd_v4_2_ip_block, gated probe patch)
+  -> Liverpool UVD 4.2 hardware (H.264/MPEG-2/VC-1 class decode)
+```
+
+Apps never call VA-API directly. Kodi/VLC/Jellyfin/Plex benefit only
+through MediaCodec/Codec2. A direct VA-API path exists only outside
+Android (plain PS4 Linux), which is what Step 1 tests.
+
+## What this change does (all default-off)
+
+| Piece | File | Behaviour |
+| --- | --- | --- |
+| Kernel probe | `patches/liverpool-uvd-probe.patch` (copy in `releases/release-1.0/kernel/`) | Registers `uvd_v4_2` for Liverpool **only** when `amdgpu.ps4_uvd=1` is on the kernel command line **and** public `amdgpu/bonaire_uvd.bin` is present in `/lib/firmware`. Firmware failure marks the instance harvested and boot continues (software decode). Gladius and VCE untouched. |
+| Firmware | `tools/hwdecode/fetch-firmware.sh`, `runtime-additions.json` | Downloads AMD's public `bonaire_uvd.bin` from linux-firmware (kernel.org), verifies pinned SHA256 `30eed8d6…b96c9` (232752 bytes), redistributable under LICENCE.amdgpu. No Sony firmware, no keys, nothing extracted from a console. |
+| Initramfs | `repack-runtime.py --additions` | Adds the verified firmware to `/lib/firmware/amdgpu/` in the initramfs (`tools/hwdecode/prepare-additions.py` assembles the additions dir in CI). Inert without the kernel parameter. |
+| Android namespace | `runtime/opt/androidtv-ps4/android-child.sh` | Creates `/dev/dri/card0` + `renderD128` (666) when the host node exists, so the codec service can open VA-API even if ueventd ordering races. |
+| Diagnostics | `runtime/usr/sbin/androidtv-ps4-start` (= `autoboot.sh`) | Logs UVD firmware presence, probe parameter state, kernel UVD log lines and VA-API vendor library inventory at every boot. Non-fatal. |
+| Proof test | `tools/hwdecode/check-hwdecode.sh` | Plain-Linux Step 1 test: IP blocks, firmware, vainfo, generated 1080p H.264 clip, VA-API vs software frame-hash comparison, CPU wall-clock comparison. |
+| Android check | `tools/hwdecode/check-android-vaapi.sh` | Read-only adb inventory: props, `/dev/dri`, VA libraries, registered `c2.ffmpeg.*` components. |
+| CI | `.github/workflows/build.yml` | Checks, firmware fetch+verify, test-kernel build, host Mesa VA build, PKG build (fails if no `.pkg`), split-part GitHub Release on `main` (release job alone has `contents: write`). |
+
+## Step 1 — prove the hardware outside Android (do this first)
+
+You need: a PS4 running plain PS4 Linux (Strawberry USB boot or SSH),
+the test kernel from CI (`kernel-test` artifact, `bzImage`), and the
+public firmware. **Do not edit Android yet.**
+
+1. Fetch firmware on any Linux machine and copy it to the console
+   Linux filesystem at `/lib/firmware/amdgpu/bonaire_uvd.bin`:
+
+   ```sh
+   tools/hwdecode/fetch-firmware.sh ./additions
+   # copy ./additions/lib/firmware/amdgpu/bonaire_uvd.bin to the console
+   ```
+
+2. Boot the test kernel with the probe parameter. With this project's
+   loader that means appending `amdgpu.ps4_uvd=1` to
+   `/user/app/ps4-android/boot/bootargs.txt` (VERIFY exact path on your
+   install via FTP) and replacing `bzImage` with the CI test kernel —
+   or use your normal PS4 Linux boot method with the same parameter.
+   **Rollback is removing that one word.** If the screen stays black,
+   power off with the power button, remove the parameter, boot again:
+   you are back on the stock kernel path.
+
+3. In the Linux shell, run the proof test (install `ffmpeg` and
+   `vainfo`/`libva-mesa-driver` from your distro if missing):
+
+   ```sh
+   sh check-hwdecode.sh            # generates a 1080p H.264 clip
+   sh check-hwdecode.sh file.mkv   # or test your own H.264 file
+   ```
+
+4. Read the verdict by exit code:
+
+   | Code | Meaning | Next step |
+   | --- | --- | --- |
+   | `0` PASS | UVD block up, firmware accepted, VA-API decode frame-exact vs software | Go to Step 2 below. |
+   | `2` | No UVD IP block in dmesg | Test kernel/parameter not active. Check `grep ps4_uvd /proc/cmdline` and the `detected ip block` lines. |
+   | `3` | Firmware missing or rejected | If *missing*: fetch step wrong. If *rejected* (Bonaire firmware not accepted by Liverpool): **stop here** — see decision tree. |
+   | `4` | No VA driver/render node | Install distro `libva-mesa-driver` + `vainfo`, or use the CI `mesa-vaapi` artifact. Not a kernel problem. |
+   | `5` | Decode error or frame mismatch | Attach `hwdecode-report.txt` + dmesg to an issue. Do not enable in Android. |
+
+### Decision tree if the public firmware is rejected
+
+The linux-psx experiment needed a custom backend plus
+`amdgpu/liverpool_uvd.bin`. Obtaining that file means extracting it
+from your own console's system software. That conflicts with the
+"publicly distributed firmware only" rule for this project, so it is
+**not** done here and no such file is redistributed. Options if Step 1
+fails at code 3, in order:
+
+1. Evaluate the Strawberry 7.3.x kernel as a separate, larger project
+   (it claims working UVD; its boot/runtime integration differs).
+2. Port the linux-psx experimental runtime as its own gated experiment
+   (large; GPL; needs its maintainer's restrictions accepted).
+3. Accept software H.264 decoding on fat/Slim and rely on server-side
+   H.264 transcodes for Jellyfin/Plex.
+
+## Step 2 — Android integration (only after Step 1 PASS)
+
+1. Add `amdgpu.ps4_uvd=1` to the production `bootargs.txt` asset (one
+   line, in the same change that ships the test kernel as `bzImage`).
+   Without Step 1 PASS this must not ship.
+2. Boot Android and run `tools/hwdecode/check-android-vaapi.sh`.
+   Confirm `/dev/dri/renderD128`, props (`media.sf.hwaccel=1`,
+   `debug.ffmpeg-codec2.hwaccel.drm=0` copy-back), and the
+   `hardware.txt`/progress log UVD lines from the boot script.
+3. **Android VA libraries (VERIFY on first boot):** if the boot log
+   says `VA-API vendor libraries: none found`, the BRTDTV base image
+   has no `radeonsi_drv_video.so`/`libva.so`. c2.ffmpeg then falls back
+   to software (safe, no gain). Building Bionic VA libraries is the
+   remaining piece; the CI `mesa-vaapi-android` job attempts it and is
+   non-gating until proven. Do not copy glibc-built `.so` files into
+   Android — they will not load.
+4. Per-app checklist (record CPU before/after with
+   `adb shell dumpsys cpuinfo` while the same clip plays):
+
+   | App | Path | Expected on Liverpool | CPU before | CPU after |
+   | --- | --- | --- | --- | --- |
+   | Kodi 21.3 | MediaCodec (c2.ffmpeg) | H.264 hardware if VA libs present | software | pending on-console |
+   | VLC 3.7.1 | MediaCodec | H.264 hardware if VA libs present | software | pending on-console |
+   | Jellyfin Android TV | ExoPlayer → MediaCodec | H.264 direct-play hardware; HEVC transcode to H.264 on server for hardware path | software | pending on-console |
+   | Plex | MediaCodec | H.264 direct-play hardware; HEVC needs server transcode | software | pending on-console |
+   | YouTube (SmartTube/YouTube TV) | MediaCodec, mostly VP9/AV1 | **No gain expected** — Liverpool has no VP9/AV1 decoder; sign-in required as today | software | pending (expect ~unchanged) |
+
+5. Rollback at any point: remove `amdgpu.ps4_uvd=1` from bootargs.
+   The firmware file and libraries become inert; decoding returns to
+   software with no other change.
+
+## Codec expectations by console
+
+| Codec | Liverpool (fat/Slim) | Gladius (Pro) |
+| --- | --- | --- |
+| H.264 1080p high-bitrate | UVD 4.2 — target of this probe | likely, unverified here |
+| H.264 4K | above UVD 4.2 design envelope — do not promise | unverified |
+| HEVC/H.265 | **no hardware decoder in silicon** | possibly (Polaris-derived) — unverified, not enabled |
+| VP9 / AV1 | no hardware decoder | no (VP9 not in Gladius UVD claims) |
+
+## CI (Step 3)
+
+`.github/workflows/build.yml` runs on push/PR:
+
+- `checks` — offline tests (`test_hwdecode.py`, shell syntax, manifest
+  hashes, patch sanity).
+- `firmware` — fetches and hash-verifies the public firmware.
+- `kernel` — clones the pinned PS4 kernel (override with repo variable
+  `KERNEL_REPO_URL`; the historical `sony-jaguar-devs/ps4-linux` URL
+  currently returns 404 — restoring/mirroring that source is required
+  for this job to go green), applies the primary-formats and UVD probe
+  patches, builds `bzImage`, uploads it as the `kernel-test` artifact.
+- `mesa-vaapi` — builds the host Mesa 24.0.8 radeonsi VA driver for the
+  Step 1 Linux test.
+- `mesa-vaapi-android` — best-effort, non-gating attempt at Bionic VA
+  libraries (see Step 2.3).
+- `package` — follows `docs/BUILD.md`: pinned deps, base PKG download
+  (`PKG_URL` repo variable; default is the MediaFire link in
+  `docs/DOWNLOAD.md`, SHA256-verified), asset extraction, runtime
+  repack with additions, `build-release.py`. **Fails if no `.pkg` is
+  produced.** Uploads the `.pkg`, checksums and logs as artifacts.
+- `release` — **only on push to `main`**, and the only job with
+  `permissions: contents: write`. Publishes a GitHub Release with the
+  `.pkg` split into <2 GiB parts (the 3.1 GB package exceeds GitHub's
+  per-file limit, same approach as the 1.0 release), `SHA256SUMS.txt`,
+  the test kernel and build notes.
+
+## Open VERIFY list (needs a console)
+
+- Does Liverpool accept public `bonaire_uvd.bin` (Step 1, code 3)?
+- Does `uvd_v4_2_hw_init` ring test pass, or hang/timeout?
+- Does the pinned 6.15.4 fork `cik.c` still carry the commented UVD
+  line this patch targets? (CI kernel job fails loudly if not.)
+- Does the BRTDTV image ship `libva.so` + `radeonsi_drv_video.so`?
+- Exact `bootargs.txt` path/format on an installed system.
+- Frame-exactness and CPU numbers per app (Step 2 table).

@@ -416,6 +416,21 @@ if [ "$gpu" = 0x9924 ]; then
  echo "fed7b1080589b15d7f7b3b008544b750707917b3110e53d1a67ce0f51d78dd93  $mesa32" | sha256sum -c -
  stage 'Applied PS4 Pro raster configuration'
 fi
+# Experimental Liverpool UVD probe status (docs/HWDECODE.md). Diagnostic
+# only: the kernel decides (amdgpu.ps4_uvd=1 plus public bonaire_uvd.bin
+# firmware in /lib/firmware/amdgpu). Every check here is non-fatal and
+# the fallback is the current software decoding path.
+uvd_fw=$(ls /lib/firmware/amdgpu/*uvd* 2>/dev/null | tr '\n' ' ' || true)
+stage "UVD probe firmware: ${uvd_fw:-none}"
+if grep -q 'amdgpu.ps4_uvd=1' /proc/cmdline 2>/dev/null; then
+ stage 'UVD probe parameter: enabled'
+else
+ stage 'UVD probe parameter: disabled (default)'
+fi
+uvd_log=$(dmesg 2>/dev/null | grep -i 'uvd' | tail -n 3 | tr '\n' ';' || true)
+stage "UVD kernel log: ${uvd_log:-none}"
+va_libs=$(ls /android/system/vendor/lib64/libva.so /android/system/vendor/lib64/dri/*drv_video.so /android/system/vendor/lib/dri/*drv_video.so 2>/dev/null | tr '\n' ' ' || true)
+stage "VA-API vendor libraries: ${va_libs:-none found (software decode fallback)}"
 sh "$assets/controller-home.sh"
 echo '2d10e6f61a3d58cd8ccc64e03a94a6a48da82ce15c453cf7844979a0ec35b375  /android/system/vendor/lib64/hw/gralloc.gbm.so' | sha256sum -c -
 stage 'Launching Android init with verified graphics baseline (standard-v1)'
