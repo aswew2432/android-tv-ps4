@@ -89,13 +89,12 @@ cat >> "$WORK/android-x86_64.cross" <<EOF
 
 [built-in options]
 EOF
-CODECS="h264dec,mpeg2dec,mpeg4dec,vc1dec,vp9dec,jpegdec"
+CODECS="h264dec,mpeg2dec,vc1dec"
 if ! meson setup "$WORK/mesa-build" "$MESA_DIR" \
     --cross-file "$WORK/android-x86_64.cross" \
     --prefix "$WORK/mesa-install" \
     -Dplatforms=android \
     -Dgallium-drivers=radeonsi \
-    -Dgallium-va=enabled \
     -Dvideo-codecs="$CODECS" \
     -Dvulkan-drivers= \
     -Dopengl=false -Dgbm=disabled -Degl=disabled -Dglx=disabled \

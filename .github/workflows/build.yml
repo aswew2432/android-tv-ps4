@@ -93,8 +93,18 @@ jobs:
       - name: Clone pinned PS4 kernel
         run: |
           mkdir -p build/deps
-          git clone "$KERNEL_REPO_URL" build/deps/ps4-linux
-          git -C build/deps/ps4-linux checkout --detach "$KERNEL_COMMIT"
+          rm -rf build/deps/ps4-linux
+          git init -q build/deps/ps4-linux
+          git -C build/deps/ps4-linux remote add origin "$KERNEL_REPO_URL"
+          rc=0
+          git -C build/deps/ps4-linux fetch --depth 1 origin "$KERNEL_COMMIT" 2>/tmp/kfetch.log || rc=$?
+          if [ "$rc" != 0 ]; then
+            echo "::error::KERNEL: fetch of $KERNEL_COMMIT from $KERNEL_REPO_URL failed rc=$rc"
+            tail -n 15 /tmp/kfetch.log | while IFS= read -r l; do echo "::error::KERNEL: $l"; done
+            exit 1
+          fi
+          git -C build/deps/ps4-linux checkout -q --detach FETCH_HEAD
+          git -C build/deps/ps4-linux rev-parse HEAD
       - name: Apply patches (primary formats + gated UVD probe)
         run: |
           git -C build/deps/ps4-linux apply ../../../patches/liverpool-primary-formats.patch
@@ -162,28 +172,24 @@ jobs:
           test -f build/mesa/meson.build
       - name: Build radeonsi VA driver
         run: |
-          CODECS="h264dec,mpeg2dec,mpeg4dec,vc1dec,vp9dec,jpegdec"
-          if ! meson setup build/mesa-build build/mesa \
+          set -o pipefail
+          meson setup build/mesa-build build/mesa \
             -Dgallium-drivers=radeonsi \
-            -Dgallium-va=enabled \
-            -Dvideo-codecs="$CODECS" \
-            -Dvulkan-drivers=; then
-            echo "meson setup with -Dgallium-va failed (option may not exist in Mesa 24.0.8); tail of log:"
-            tail -n 40 build/mesa-build/meson-logs/meson-log.txt 2>/dev/null || true
-            echo "Retrying without -Dgallium-va (VA follows libva detection + video-codecs)..."
-            rm -rf build/mesa-build
-            meson setup build/mesa-build build/mesa \
-              -Dgallium-drivers=radeonsi \
-              -Dvideo-codecs="$CODECS" \
-              -Dvulkan-drivers= || { tail -n 60 build/mesa-build/meson-logs/meson-log.txt 2>/dev/null || true; exit 1; }
-          fi
-          ninja -C build/mesa-build
+            -Dvideo-codecs=h264dec,mpeg2dec,vc1dec \
+            -Dvulkan-drivers= 2>&1 | tee /tmp/meson-setup.log
+          ninja -C build/mesa-build 2>&1 | tee /tmp/meson-build.log
           mkdir -p build/vaapi-host
           find build/mesa-build -name '*drv_video.so' -exec cp {} build/vaapi-host/ \;
           ls -l build/vaapi-host
       - name: Surface meson errors (diagnostics)
         if: failure()
         run: |
+          for f in /tmp/meson-setup.log /tmp/meson-build.log; do
+            if [ -f "$f" ]; then
+              grep -n "^ERROR\|error:" "$f" | head -n 20 | while IFS= read -r l; do echo "::error::LOG: $l"; done
+              tail -n 25 "$f" | while IFS= read -r l; do echo "::error::LOGTAIL: $l"; done
+            fi
+          done
           log=build/mesa-build/meson-logs/meson-log.txt
           if [ -f "$log" ]; then
             grep -n "^ERROR" "$log" | head -n 20 | while IFS= read -r l; do echo "::error::MESON-ERR: $l"; done
@@ -291,6 +297,8 @@ jobs:
           UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
           touch /tmp/mf.cookies
           diag() { echo "::error::PKGDL: $*"; }
+          DEFAULT_MF="https://www.mediafire.com/file/5d0fd8diux8xvii/Android-TV-for-PS4-1.1-b132.pkg/file"
+          EXP_SHA="$PKG_SHA256"; EXP_SIZE="$PKG_SIZE"
           direct=""
           case "$PKG_URL" in
             *mediafire.com/file/*)
@@ -305,12 +313,24 @@ jobs:
               direct="$PKG_URL"
               ;;
           esac
-          diag "direct link: ${direct:-NONE}"
-          [ -n "$direct" ] || { diag "FAIL: no direct link extracted (set repo variable PKG_URL to a direct download URL)"; exit 1; }
-          curl -fL --retry 3 --retry-delay 5 -A "$UA" -b /tmp/mf.cookies -o build/base.pkg "$direct" || { diag "FAIL: direct download failed rc=$?"; exit 1; }
+          if [ -n "$direct" ]; then
+            diag "downloading direct link: $direct"
+            curl -fL --retry 3 --retry-delay 5 -A "$UA" -b /tmp/mf.cookies -o build/base.pkg "$direct" || { diag "FAIL: direct download failed"; exit 1; }
+          elif [ "$PKG_URL" = "$DEFAULT_MF" ]; then
+            diag "MediaFire page unreachable from this runner; falling back to upstream v1.0 parts on GitHub releases (pinned hash enforced)"
+            curl -fL --retry 3 --retry-delay 5 -o build/base.pkg.part1 "https://github.com/odiecay/android-tv-ps4/releases/download/v1.0/Android-TV-for-PS4.pkg.part1" || { diag "FAIL: part1 download failed"; exit 1; }
+            curl -fL --retry 3 --retry-delay 5 -o build/base.pkg.part2 "https://github.com/odiecay/android-tv-ps4/releases/download/v1.0/Android-TV-for-PS4.pkg.part2" || { diag "FAIL: part2 download failed"; exit 1; }
+            cat build/base.pkg.part1 build/base.pkg.part2 > build/base.pkg
+            EXP_SHA="5564ccb30329123407ad03769732c0c4fc4e63084b1795d7fc7faf04dcf8ff25"
+            EXP_SIZE="3108306944"
+            diag "joined upstream v1.0 parts; verifying against pinned v1.0 hash"
+          else
+            diag "FAIL: no direct link extracted and PKG_URL is custom (set vars.PKG_URL to a direct download URL)"
+            exit 1
+          fi
           size=$(stat -c %s build/base.pkg)
-          [ "$size" = "$PKG_SIZE" ] || { diag "FAIL: size $size != $PKG_SIZE sha=$(sha256sum build/base.pkg | cut -d' ' -f1)"; exit 1; }
-          echo "$PKG_SHA256  build/base.pkg" | sha256sum -c -
+          [ "$size" = "$EXP_SIZE" ] || { diag "FAIL: size $size != $EXP_SIZE sha=$(sha256sum build/base.pkg | cut -d' ' -f1)"; exit 1; }
+          echo "$EXP_SHA  build/base.pkg" | sha256sum -c -
       - name: Extract assets with PkgTool.Core
         run: |
           PKGTOOL=$(find build/toolchain -name PkgTool.Core | head -1)
