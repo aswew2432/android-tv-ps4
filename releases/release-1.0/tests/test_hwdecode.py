@@ -91,6 +91,28 @@ if workflow.exists():
     check(text.count("contents: write") == 1,
           "only the release job may have contents: write")
     check("needs:" in text and "release:" in text, "workflow release job must depend on package job")
+    # Release only when a verified .pkg exists, and never for a test build.
+    check("needs.package.outputs.pkg_built == 'true'" in text,
+          "release job must require the package job's pkg_built output")
+    check("inputs.uvd_test != true" in text,
+          "release job must refuse to publish a UVD test build")
+    check("uvd_test:" in text, "workflow must expose the uvd_test dispatch input")
+    # The only place that may enable the parameter is the gated test step.
+    enable = [m for m in re.finditer(r"- name: Enable the UVD probe[^\n]*\n((?:        [^\n]*\n)+)", text)]
+    check(len(enable) == 1, "exactly one test-enable step may exist")
+    block = enable[0].group(1)
+    check("inputs.uvd_test == true" in block,
+          "the UVD test enablement step must be gated on the dispatch input")
+    # Packaged runtime files must never carry the parameter as an assignment.
+    for path in repo.glob("releases/release-1.0/runtime/**/*"):
+        if not path.is_file():
+            continue
+        for line in path.read_text(errors="replace").splitlines():
+            stripped = line.strip()
+            if stripped.startswith("#"):
+                continue
+            check(not re.search(r"(append|bootargs|cmdline)[^#]*amdgpu\.ps4_uvd=1", stripped),
+                  f"{path} assigns amdgpu.ps4_uvd=1 in packaged content")
 
 print("PASS: UVD probe is gated (param + public firmware), fail-soft, manifest-consistent; "
       "Android keeps software fallback props; CI fails without a .pkg")

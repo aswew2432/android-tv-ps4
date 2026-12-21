@@ -12,6 +12,11 @@ on:
       - "**"
   pull_request:
   workflow_dispatch:
+    inputs:
+      uvd_test:
+        description: "Build a TEST .pkg with amdgpu.ps4_uvd=1 enabled (Step 1 only; never released)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -571,6 +576,21 @@ jobs:
           else
             echo "No test kernel artifact; keeping pinned base bzImage."
           fi
+      - name: Enable the UVD probe in this test build only
+        # Manual Step 1 testing inside Android. The released package can never
+        # carry this: the packaged bootargs.txt has no parameter, and the
+        # launcher re-copies boot/ files from the package on every launch.
+        if: env.BASE_UNAVAILABLE != '1' && inputs.uvd_test == true
+        run: |
+          A=build/runtime/assets/bootargs.txt
+          [ -f "$A" ] || { echo "::error::UVDTEST: $A missing"; exit 1; }
+          tr -d '\r\n' < "$A" > "$A.one-line"
+          grep -q 'amdgpu.ps4_uvd=1' "$A.one-line" || printf ' amdgpu.ps4_uvd=1' >> "$A.one-line"
+          mv "$A.one-line" "$A"
+          echo "::warning::UVDTEST: this .pkg boots with amdgpu.ps4_uvd=1 enabled. Test artifact only, do not distribute. Step 1 must pass before using it, and it must never be installed on a console you are not testing."
+          cat "$A"; echo
+          mkdir -p build/dist
+          printf 'TEST BUILD - amdgpu.ps4_uvd=1 enabled. Not for distribution. See docs/HWDECODE.md Step 1.\n' > build/dist/TEST-BUILD-uvd.txt
       - name: Prepare build inputs
         if: env.BASE_UNAVAILABLE != '1'
         run: |
@@ -654,7 +674,10 @@ jobs:
     # Runs only on main AND only when the package job actually produced a
     # verified .pkg. With BASE_UNAVAILABLE set, pkg_built is empty, so this
     # job is skipped: no release, no tag, no artifacts.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.package.outputs.pkg_built == 'true'
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && needs.package.outputs.pkg_built == 'true'
+      && inputs.uvd_test != true
     runs-on: ubuntu-24.04
     permissions:
       contents: write
