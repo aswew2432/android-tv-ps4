@@ -5,6 +5,9 @@
 !/README.md
 !/CONTRIBUTING.md
 !/.github/ISSUE_TEMPLATE/*.yml
+!/.github/workflows/*.yml
+!/tools/hwdecode/*.sh
+!/tools/hwdecode/*.py
 !/docs/*.md
 !/docs/reference-logs/*.txt
 !/branding/repository-banner.svg

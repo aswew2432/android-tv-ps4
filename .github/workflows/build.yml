@@ -1,0 +1,395 @@
+name: build
+
+# Step 3 CI for hardware video decoding (docs/HWDECODE.md).
+# Builds the gated test kernel, the public firmware pin, host Mesa VA
+# driver, and the Android TV .pkg following docs/BUILD.md. The package
+# job FAILS if no .pkg is produced. Only the release job may write
+# release contents, and it runs only on pushes to main.
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PKG_SHA256: "092b97255e12e6a6fbe4049b170c3a32acf0c9ecf2b6574c46deb48d8ae67286"
+  PKG_SIZE: "3123380224"
+  KERNEL_COMMIT: "be8199c3c1617239c2b798663e86bc0dd22d2bdb"
+  MESA_VERSION: "24.0.8"
+
+jobs:
+  checks:
+    name: checks
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends busybox-static gcc
+      - name: Shell syntax
+        run: |
+          for s in tools/hwdecode/*.sh \
+                   releases/release-1.0/runtime/opt/androidtv-ps4/android-child.sh \
+                   releases/release-1.0/runtime/usr/sbin/androidtv-ps4-start; do
+            sh -n "$s"
+          done
+          chmod +x tools/hwdecode/*.sh
+      - name: Offline hwdecode tests
+        run: python3 releases/release-1.0/tests/test_hwdecode.py
+      - name: Kernel patch sanity
+        run: |
+          git apply --stat patches/liverpool-uvd-probe.patch
+          grep -q "request_firmware_direct" patches/liverpool-uvd-probe.patch
+          grep -q "amdgpu.ps4_uvd" patches/liverpool-uvd-probe.patch
+          cmp patches/liverpool-uvd-probe.patch \
+              releases/release-1.0/kernel/liverpool-uvd-probe.patch
+
+  firmware:
+    name: public firmware fetch + verify
+    needs: checks
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch public bonaire_uvd.bin from linux-firmware
+        run: |
+          chmod +x tools/hwdecode/fetch-firmware.sh
+          tools/hwdecode/fetch-firmware.sh build/additions
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vaapi-firmware
+          path: build/additions/lib/firmware/amdgpu/bonaire_uvd.bin
+          if-no-files-found: error
+          retention-days: 30
+
+  kernel:
+    name: test kernel (Liverpool UVD probe)
+    needs: checks
+    runs-on: ubuntu-24.04
+    env:
+      # Override with repo variable KERNEL_REPO_URL if the pinned source
+      # moves. The historical sony-jaguar-devs URL returns 404 at the
+      # time of writing; this job then fails loudly at clone (by design).
+      KERNEL_REPO_URL: ${{ vars.KERNEL_REPO_URL || 'https://github.com/sony-jaguar-devs/ps4-linux.git' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install kernel build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc make bc flex bison libelf-dev libssl-dev dwarves
+      - name: Clone pinned PS4 kernel
+        run: |
+          mkdir -p build/deps
+          git clone "$KERNEL_REPO_URL" build/deps/ps4-linux
+          git -C build/deps/ps4-linux checkout --detach "$KERNEL_COMMIT"
+      - name: Apply patches (primary formats + gated UVD probe)
+        run: |
+          git -C build/deps/ps4-linux apply ../../../patches/liverpool-primary-formats.patch
+          git -C build/deps/ps4-linux apply ../../../patches/liverpool-uvd-probe.patch
+      - name: Build bzImage from repo config
+        run: |
+          mkdir -p build/kernel
+          cp releases/release-1.0/kernel/config build/kernel/.config
+          make -C build/deps/ps4-linux O="$(pwd)/build/kernel" olddefconfig
+          make -C build/deps/ps4-linux O="$(pwd)/build/kernel" -j"$(nproc)" bzImage
+      - name: Fail if no bzImage
+        run: |
+          test -f build/kernel/arch/x86/boot/bzImage || { echo "FAIL: no bzImage produced"; exit 1; }
+          cp build/kernel/.config build/kernel/resolved.config
+          sha256sum build/kernel/arch/x86/boot/bzImage build/kernel/resolved.config > build/kernel/SHA256SUMS.txt
+          cat build/kernel/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernel-test
+          path: |
+            build/kernel/arch/x86/boot/bzImage
+            build/kernel/resolved.config
+            build/kernel/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 90
+      - name: Explain clone failures
+        if: failure()
+        run: |
+          echo "::error::Kernel job failed. If cloning failed with 404, the pinned PS4 kernel source (sony-jaguar-devs/ps4-linux @ $KERNEL_COMMIT) is unavailable; mirror it and set repo variable KERNEL_REPO_URL. See docs/HWDECODE.md."
+          echo "Kernel source: $KERNEL_REPO_URL @ $KERNEL_COMMIT" >> "$GITHUB_STEP_SUMMARY"
+
+  mesa-vaapi:
+    name: host Mesa VA driver (Step 1 proof)
+    needs: checks
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Mesa build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            meson ninja-build gcc g++ libdrm-dev libva-dev libelf-dev \
+            libexpat1-dev llvm python3-mako python3-setuptools pkg-config
+      - name: Clone Mesa pinned version
+        run: git clone --depth 1 --branch "mesa-$MESA_VERSION" https://gitlab.com/mesa/mesa.git build/mesa
+      - name: Build radeonsi VA driver
+        run: |
+          meson setup build/mesa-build build/mesa \
+            -Dgallium-drivers=radeonsi \
+            -Dgallium-va=enabled \
+            -Dvulkan-drivers= \
+            -Dplatforms=drm \
+            -Dopengl=false -Degl=disabled -Dgbm=disabled -Dglx=disabled
+          ninja -C build/mesa-build src/gallium/drivers/radeonsi/libmesa_radeonsi.la 2>/dev/null || \
+            ninja -C build/mesa-build
+          mkdir -p build/vaapi-host
+          find build/mesa-build -name '*drv_video.so' -exec cp {} build/vaapi-host/ \;
+          ls -l build/vaapi-host
+      - name: Fail if no VA driver
+        run: |
+          ls build/vaapi-host/*drv_video.so || { echo "FAIL: no radeonsi_drv_video.so built"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mesa-vaapi-host
+          path: build/vaapi-host/
+          if-no-files-found: error
+          retention-days: 30
+
+  mesa-vaapi-android:
+    name: Android Bionic VA libraries (best effort)
+    needs: checks
+    # Best effort until proven on a console: the base image may already
+    # ship these libraries (see HWDECODE Step 2.3). Never gate the .pkg
+    # on this job, and never copy glibc builds into Android.
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies + NDK
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends meson ninja-build clang
+          curl -fsSL -o /tmp/ndk.zip https://dl.google.com/android/repository/android-ndk-r26c-linux.zip
+          unzip -q /tmp/ndk.zip -d /tmp
+          echo "ANDROID_NDK_HOME=/tmp/android-ndk-r26c" >> "$GITHUB_ENV"
+      - name: Clone Mesa and AOSP libva
+        run: |
+          git clone --depth 1 --branch "mesa-$MESA_VERSION" https://gitlab.com/mesa/mesa.git build/mesa
+          git clone --depth 1 -b android13-release https://android.googlesource.com/platform/external/libva build/libva-src || \
+            git clone --depth 1 https://android.googlesource.com/platform/external/libva build/libva-src
+      - name: Attempt Android VA build
+        run: |
+          chmod +x tools/hwdecode/build-vaapi-android.sh
+          tools/hwdecode/build-vaapi-android.sh build/mesa build/libva-src build/vaapi-android
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mesa-vaapi-android
+          path: build/vaapi-android/
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Summary
+        run: |
+          echo "Android Bionic VA library attempt finished (best effort, non-gating)." >> "$GITHUB_STEP_SUMMARY"
+          echo "If no artifact was produced, the base image inventory from the package job decides next steps. See docs/HWDECODE.md Step 2.3." >> "$GITHUB_STEP_SUMMARY"
+
+  package:
+    name: Android TV package (.pkg)
+    needs: [checks, firmware]
+    runs-on: ubuntu-24.04
+    env:
+      # Direct-download URL for the pinned 1.1 base package. Default is
+      # the MediaFire page from docs/DOWNLOAD.md; if that page does not
+      # yield the exact pinned bytes, set repo variable PKG_URL to a
+      # direct link (the SHA256 check below fails loudly either way).
+      PKG_URL: ${{ vars.PKG_URL || 'https://www.mediafire.com/file/5d0fd8diux8xvii/Android-TV-for-PS4-1.1-b132.pkg/file' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Install build dependencies (docs/BUILD.md)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld gcc make python3 python3-pil squashfs-tools \
+            busybox-static file unzip curl
+          python3 --version; clang --version | head -1
+      - name: Download OpenOrbis toolchain (latest Linux asset)
+        run: |
+          mkdir -p build/toolchain
+          asset=$(gh api repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest \
+            --jq '[.assets[] | select(.name | test("linux"; "i"))][0].url')
+          [ -n "$asset" ] && [ "$asset" != "null" ] || { echo "FAIL: no Linux toolchain asset found on latest OpenOrbis release"; exit 1; }
+          echo "Toolchain asset: $asset"
+          curl -fsSL -H "Accept: application/octet-stream" -o build/toolchain/pkg.zip "$asset"
+          unzip -q build/toolchain/pkg.zip -d build/toolchain/unpacked || tar -xf build/toolchain/pkg.zip -C build/toolchain/unpacked
+          find build/toolchain -name PkgTool.Core -o -name create-fself | head
+      - name: Clone pinned helper dependencies
+        run: |
+          mkdir -p build/deps
+          git clone https://github.com/sleirsgoevy/ps4-libjbc.git build/deps/libjbc
+          git -C build/deps/libjbc checkout --detach 4dd18714fa7af7e15813d6a11537b60bb8c6f79c
+          git clone https://github.com/Scene-Collective/ps4-payload-sdk.git build/deps/payload-sdk
+          git -C build/deps/payload-sdk checkout --detach b7326416c23ce14639e9180a24093bdc5eedb579
+      - name: Download and verify base package
+        run: |
+          curl -fsSL -o build/base.pkg "$PKG_URL"
+          size=$(stat -c %s build/base.pkg)
+          [ "$size" = "$PKG_SIZE" ] || { echo "FAIL: base pkg size $size != $PKG_SIZE (set vars.PKG_URL to a direct download URL)"; exit 1; }
+          echo "$PKG_SHA256  build/base.pkg" | sha256sum -c -
+      - name: Extract assets with PkgTool.Core
+        run: |
+          PKGTOOL=$(find build/toolchain -name PkgTool.Core | head -1)
+          [ -n "$PKGTOOL" ] || { echo "FAIL: PkgTool.Core not found in toolchain"; exit 1; }
+          chmod +x "$PKGTOOL" || true
+          DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 "$PKGTOOL" pkg_extract build/base.pkg build/extracted
+          ASSETS=$(dirname "$(find build/extracted -name system.sfs | head -1)")
+          [ -n "$ASSETS" ] && [ -f "$ASSETS/bzImage" ] || { echo "FAIL: extracted assets not found"; exit 1; }
+          echo "ASSETS=$ASSETS" >> "$GITHUB_ENV"
+          ls "$ASSETS"
+      - name: Assemble runtime additions (firmware + base files)
+        run: |
+          chmod +x tools/hwdecode/fetch-firmware.sh
+          mkdir -p build/additions
+          tools/hwdecode/fetch-firmware.sh build/additions
+          python3 tools/hwdecode/prepare-additions.py --assets "$ASSETS" --out build/additions
+      - name: Repack runtime with UVD diagnostics + firmware
+        run: |
+          python3 releases/release-1.0/repack-runtime.py \
+            --assets "$ASSETS" \
+            --output build/runtime/assets \
+            --additions build/additions
+      - name: Use test kernel when available
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-test
+          path: build/kernel-test
+      - name: Swap in test kernel bzImage if present
+        run: |
+          if [ -f build/kernel-test/bzImage ]; then
+            cp build/kernel-test/bzImage build/runtime/assets/bzImage
+            echo "Using CI test kernel (UVD probe gated off by default)."
+          else
+            echo "No test kernel artifact; keeping pinned base bzImage."
+          fi
+      - name: Prepare build inputs
+        run: |
+          SDK=$(dirname "$(find build/toolchain -name create-fself | head -1)/..")
+          [ -n "$SDK" ] || { echo "FAIL: OpenOrbis SDK not found"; exit 1; }
+          echo "SDK=$SDK" >> "$GITHUB_ENV"
+          mkdir -p build/dotnet-libs
+          python3 releases/release-1.0/prepare-build.py \
+            --sdk "$SDK" \
+            --libjbc build/deps/libjbc \
+            --payload-sdk build/deps/payload-sdk \
+            --output build/prepared
+      - name: Build .pkg (docs/BUILD.md)
+        run: |
+          python3 releases/release-1.0/build-release.py \
+            --sdk "$SDK" \
+            --template build/prepared/template \
+            --objects build/prepared/objects \
+            --runtime "$(pwd)/build/dotnet-libs" \
+            --assets build/runtime/assets \
+            --probe-build build/prepared/payload \
+            --probe-linker releases/release-1.0/helpers/linker.x \
+            --build build/package \
+            --output build/dist
+      - name: Fail if no .pkg produced
+        run: |
+          ls -l build/dist/ || true
+          compgen -G "build/dist/*.pkg" > /dev/null || { echo "FAIL: no .pkg produced in build/dist"; exit 1; }
+          sha256sum build/dist/*.pkg | tee build/dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Android-TV-for-PS4-pkg
+          path: |
+            build/dist/*.pkg
+            build/dist/SHA256SUMS.txt
+            build/dist/release.json
+            build/dist/validation.txt
+          if-no-files-found: error
+          retention-days: 90
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-failure-logs
+          path: |
+            build/dist/
+            build/runtime/
+          if-no-files-found: warn
+          retention-days: 30
+
+  release:
+    name: GitHub Release (main only)
+    # Kernel artifact is attached when available; a kernel-source
+    # outage must not block publishing the .pkg built from pinned assets.
+    needs: [package]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: Android-TV-for-PS4-pkg
+          path: build/dist
+      - name: Split .pkg for GitHub's 2 GiB asset limit
+        run: |
+          mkdir -p build/release
+          PKG=$(find build/dist -name '*.pkg' | head -1)
+          [ -n "$PKG" ] || { echo "FAIL: no .pkg artifact to release"; exit 1; }
+          cp "$PKG" build/release/Android-TV-for-PS4.pkg
+          cd build/release
+          split -b 1500M -d Android-TV-for-PS4.pkg Android-TV-for-PS4.pkg.part-
+          sha256sum Android-TV-for-PS4.pkg.part-* > SHA256SUMS.txt
+          sha256sum Android-TV-for-PS4.pkg >> SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+      - name: Attach test kernel if present
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-test
+          path: build/kernel-test
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ci-${{ github.run_number }}-${{ github.sha }}
+        run: |
+          TAG_SHORT=$(echo "$TAG" | cut -c1-80)
+          cat > build/release/RELEASE-NOTES.md <<'EOF'
+          CI build from main (prerelease). Not console-verified until tested
+          on a PS4 and reported. See docs/HWDECODE.md.
+
+          The .pkg exceeds GitHub's 2 GiB per-file limit, so it is split
+          into parts (same approach as the 1.0 release). Reassemble with:
+
+              cat Android-TV-for-PS4.pkg.part-* > Android-TV-for-PS4.pkg
+              sha256sum -c SHA256SUMS.txt
+
+          The full-package SHA256 is the last line of SHA256SUMS.txt.
+          Hardware decoding is gated off by default
+          (amdgpu.ps4_uvd=1 + Step 1 proof required, docs/HWDECODE.md).
+          EOF
+          ASSETS=$(find build/release -name 'Android-TV-for-PS4.pkg.part-*' | sort)
+          [ -n "$ASSETS" ] || { echo "FAIL: no release parts"; exit 1; }
+          EXTRA=""
+          [ -f build/kernel-test/bzImage ] && EXTRA="$EXTRA build/kernel-test/bzImage build/kernel-test/SHA256SUMS.txt"
+          gh release create "$TAG_SHORT" \
+            $ASSETS \
+            build/release/SHA256SUMS.txt \
+            build/release/RELEASE-NOTES.md \
+            $EXTRA \
+            --repo "${{ github.repository }}" \
+            --title "CI build $TAG_SHORT" \
+            --notes-file build/release/RELEASE-NOTES.md \
+            --prerelease

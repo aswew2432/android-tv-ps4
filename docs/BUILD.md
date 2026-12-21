@@ -131,6 +131,8 @@ bison, OpenSSL development headers, libelf development headers and bc), then:
 git clone https://github.com/sony-jaguar-devs/ps4-linux.git build/deps/ps4-linux
 git -C build/deps/ps4-linux checkout --detach be8199c3c1617239c2b798663e86bc0dd22d2bdb
 git -C build/deps/ps4-linux apply ../../../releases/release-1.0/kernel/liverpool-primary-formats.patch
+# Optional, gated Liverpool UVD probe (default off; see HWDECODE.md):
+git -C build/deps/ps4-linux apply ../../../patches/liverpool-uvd-probe.patch
 mkdir -p build/kernel
 cp releases/release-1.0/kernel/config build/kernel/.config
 make -C build/deps/ps4-linux O="$(pwd)/build/kernel" olddefconfig
@@ -202,6 +204,10 @@ python3 releases/release-1.0/export-runtime-source.py \
 ```
 
 The connectivity helper has its own build script under `connectivity/`; provide an Android SDK and your own signing key. No signing key is stored in Git. The Linux supervisor source is under `power/`.
+
+## CI builds (GitHub Actions)
+
+`.github/workflows/build.yml` automates the steps above: offline checks, public UVD firmware fetch/verify, the test kernel (both kernel patches), a host Mesa VA driver for the plain-Linux proof test, and the `.pkg` build from the hash-verified base package. The package job fails if no `.pkg` is produced; on pushes to `main` the release job (the only job with `contents: write`) publishes split `.pkg` parts plus checksums, because the package exceeds GitHub's 2 GiB per-file limit. Two repository variables override inputs that moved: `KERNEL_REPO_URL` (pinned kernel source) and `PKG_URL` (direct base-package download). Full details and the hardware-decode stage gates are in [HWDECODE](HWDECODE.md).
 
 ## Artwork and release checks
 

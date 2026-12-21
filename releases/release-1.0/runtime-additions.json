@@ -65,6 +65,10 @@
       "sha256": "64a04c1047efa12cbda4d42d36df3848038d6171680d2118194a4a49b250f281",
       "mode": "0755",
       "source": "Ubuntu e2fsprogs 1.47.2-1ubuntu1 /usr/sbin/tune2fs, the same build as the mke2fs and e2fsck already in the initramfs; uses the libext2fs, libe2p, libcom_err, libblkid and libuuid already present"
+    },
+    "lib/firmware/amdgpu/bonaire_uvd.bin": {
+      "sha256": "30eed8d680321bdc6213409a4a882442049b2a559eadb9ee2554d53b0cfb96c9",
+      "source": "linux-firmware amdgpu/bonaire_uvd.bin (232752 bytes, AMD public firmware, LICENCE.amdgpu redistributable), fetched and hash-verified by tools/hwdecode/fetch-firmware.sh. Used only by the gated Liverpool UVD probe (amdgpu.ps4_uvd=1, patches/liverpool-uvd-probe.patch); without the kernel parameter the file is inert."
     }
   }
 }
