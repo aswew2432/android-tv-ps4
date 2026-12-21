@@ -151,11 +151,20 @@ jobs:
             libgbm-dev libegl-dev libx11-dev libxcb1-dev libxcb-dri3-dev \
             libxcb-present-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-sync-dev \
             libxshmfence-dev libwayland-dev wayland-protocols
-      - name: Build libdrm >= 2.4.122 (Ubuntu 24.04 ships 2.4.120)
+      # Optional: Mesa 24.0 needs libdrm >= 2.4.109, which Ubuntu 24.04 (2.4.120)
+      # already satisfies. Build a newer one only if the download happens to work;
+      # a mirror outage must never mask the real Mesa error.
+      - name: Best-effort newer libdrm (non-gating)
+        continue-on-error: true
         run: |
           pkg-config --modversion libdrm || true
-          curl -fsSL -o /tmp/libdrm.tar.xz https://dri.freedesktop.org/libdrm/libdrm-2.4.124.tar.xz
-          tar -xf /tmp/libdrm.tar.xz -C /tmp
+          got=0
+          curl -fsSL --max-time 180 -o /tmp/libdrm.tar.xz https://dri.freedesktop.org/libdrm/libdrm-2.4.124.tar.xz && got=1
+          if [ $got -eq 0 ]; then
+            git clone --depth 1 -b libdrm-2.4.124 https://gitlab.freedesktop.org/mesa/drm.git /tmp/libdrm-2.4.124 && got=2
+          fi
+          if [ $got -eq 1 ]; then tar -xf /tmp/libdrm.tar.xz -C /tmp; fi
+          if [ $got -eq 0 ]; then echo "::warning::LIBDRM: no newer libdrm source reachable; using distro libdrm"; exit 0; fi
           meson setup /tmp/libdrm-build /tmp/libdrm-2.4.124 \
             -Dintel=disabled -Dradeon=enabled -Damdgpu=enabled \
             -Dnouveau=disabled -Dvmwgfx=disabled -Dtests=false
@@ -173,10 +182,33 @@ jobs:
       - name: Build radeonsi VA driver
         run: |
           set -o pipefail
-          meson setup build/mesa-build build/mesa \
-            -Dgallium-drivers=radeonsi \
-            -Dvideo-codecs=h264dec,mpeg2dec,vc1dec \
-            -Dvulkan-drivers= 2>&1 | tee /tmp/meson-setup.log
+          # Options differ across Mesa releases: probe meson_options.txt in the
+          # checked-out tree instead of assuming a flag exists, and fall back to
+          # progressively older spellings until one configures.
+          opts="-Dgallium-drivers=radeonsi -Dvulkan-drivers="
+          if grep -q "'video-codecs'" build/mesa/meson_options.txt; then
+            opts="$opts -Dvideo-codecs=h264dec,mpeg2dec,vc1dec"
+          fi
+          va_flag=""
+          if grep -q "'gallium-va'" build/mesa/meson_options.txt; then
+            va_flag="-Dgallium-va=enabled"
+          elif grep -q "'va'" build/mesa/meson_options.txt; then
+            va_flag="-Dva=enabled"
+          fi
+          attempts=()
+          [ -n "$va_flag" ] && attempts+=("$va_flag")
+          attempts+=("" "-Dgallium-drivers=radeonsi")
+          : > /tmp/meson-setup.log
+          configured=0
+          for attempt in "${attempts[@]}"; do
+            echo "=== meson setup attempt: $opts $attempt" | tee -a /tmp/meson-setup.log
+            rm -rf build/mesa-build
+            if meson setup build/mesa-build build/mesa $opts $attempt >> /tmp/meson-setup.log 2>&1; then
+              configured=1; echo "::notice::MESA: configured with '$opts $attempt'"; break
+            fi
+          done
+          tail -n 40 /tmp/meson-setup.log
+          [ $configured -eq 1 ] || { echo "FAIL: meson setup failed for every candidate option set"; exit 1; }
           ninja -C build/mesa-build 2>&1 | tee /tmp/meson-build.log
           mkdir -p build/vaapi-host
           find build/mesa-build -name '*drv_video.so' -exec cp {} build/vaapi-host/ \;
