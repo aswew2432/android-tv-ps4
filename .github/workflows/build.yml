@@ -219,20 +219,21 @@ jobs:
       - name: Surface meson errors (diagnostics)
         if: failure()
         run: |
+          # GitHub caps a check run at ~10 annotations, so emit the *most
+          # diagnostic* lines first (error lines, then the true tail) and keep
+          # the total small.
+          emit() { echo "::error::$1"; }
           for f in /tmp/meson-setup.log /tmp/meson-build.log; do
-            if [ -f "$f" ]; then
-              grep -n "^ERROR\|error:" "$f" | head -n 20 | while IFS= read -r l; do echo "::error::LOG: $l"; done
-              tail -n 25 "$f" | while IFS= read -r l; do echo "::error::LOGTAIL: $l"; done
-            fi
+            [ -f "$f" ] || continue
+            n=$(wc -l < "$f")
+            emit "$(basename "$f"): $n lines"
+            grep -in 'error\|traceback\|exception\|not found' "$f" | tail -n 4 > /tmp/diag.txt || true
+            while IFS= read -r l; do emit "$(basename "$f") ERR: $(echo "$l" | cut -c1-220)"; done < /tmp/diag.txt
+            tail -n 4 "$f" > /tmp/tail.txt
+            while IFS= read -r l; do emit "$(basename "$f") TAIL: $(echo "$l" | cut -c1-220)"; done < /tmp/tail.txt
           done
-          log=build/mesa-build/meson-logs/meson-log.txt
-          if [ -f "$log" ]; then
-            grep -n "^ERROR" "$log" | head -n 20 | while IFS= read -r l; do echo "::error::MESON-ERR: $l"; done
-            tail -n 30 "$log" | while IFS= read -r l; do echo "::error::MESON: $l"; done
-          else
-            echo "::error::MESON: no meson-log.txt found; ls build:"
-            ls -R build 2>/dev/null | head -n 50 | while IFS= read -r l; do echo "::error::LS: $l"; done
-          fi
+          grep -in 'error\|traceback' build/mesa-build/meson-logs/meson-log.txt 2>/dev/null | tail -n 3 > /tmp/diag2.txt || true
+          while IFS= read -r l; do emit "MESON-LOG: $(echo "$l" | cut -c1-220)"; done < /tmp/diag2.txt
       - name: Fail if no VA driver
         run: |
           ls build/vaapi-host/*drv_video.so || { echo "FAIL: no radeonsi_drv_video.so built"; exit 1; }
@@ -373,6 +374,22 @@ jobs:
           size=$(stat -c %s build/base.pkg)
           [ "$size" = "$EXP_SIZE" ] || { diag "FAIL: size $size != $EXP_SIZE sha=$(sha256sum build/base.pkg | cut -d' ' -f1)"; exit 1; }
           echo "$EXP_SHA  build/base.pkg" | sha256sum -c -
+      - name: Provide OpenSSL 1.1 for PkgTool.Core (.NET self-contained apphost)
+        continue-on-error: true
+        run: |
+          if ldconfig -p | grep -q 'libssl\.so\.1\.1'; then
+            echo "libssl1.1 already present"; exit 0
+          fi
+          # PkgTool.Core 0.2.231 bundles a .NET runtime that aborts with
+          # "No usable version of libssl was found" on Ubuntu 24.04 (libssl3 only).
+          for base in http://security.ubuntu.com/ubuntu/pool/main/o/openssl                       http://archive.ubuntu.com/ubuntu/pool/main/o/openssl; do
+            deb=$(curl -fsSL --max-time 60 "$base/" 2>/dev/null | grep -o 'libssl1\.1_[^"]*_amd64\.deb' | sort -u | tail -1) || true
+            [ -n "${deb:-}" ] || continue
+            if curl -fsSL --max-time 120 -o /tmp/libssl11.deb "$base/$deb"; then
+              sudo dpkg -i /tmp/libssl11.deb && { echo "installed $deb"; exit 0; }
+            fi
+          done
+          echo "::warning::PKGTOOL: could not install libssl1.1; the bundled PkgTool.Core may abort"
       - name: Extract assets with PkgTool.Core
         run: |
           set -uo pipefail
@@ -397,8 +414,12 @@ jobs:
 
           # Build a list of runnable candidates (files only; a directory named
           # PkgTool.Core would exec as 126, which is the bug this guards against).
+          # Native Linux hosts first (LibOrbisPkg's own build, then the OpenOrbis
+          # copy); the Windows managed dll is only a last resort because its
+          # runtimeconfig assumes a Windows desktop runtime.
           cands=()
-          while IFS= read -r p; do cands+=("$p"); done < <(find build/toolchain build/pkgtool -type f \( -name 'PkgTool.Core' -o -name 'PkgTool.Core.dll' \) | sort -u)
+          while IFS= read -r p; do cands+=("$p"); done < <(find build/toolchain build/pkgtool -type f \( -name 'PkgTool.Core' -o -name 'PkgTool.Core.dll' \) | grep -v '/windows/' | sort -u)
+          while IFS= read -r p; do cands+=("$p"); done < <(find build/toolchain build/pkgtool -type f -name 'PkgTool.Core.dll' | grep '/windows/' | sort -u || true)
           [ ${#cands[@]} -gt 0 ] || { note "no PkgTool.Core file found anywhere"; find build -maxdepth 3 | head -n 40 | while IFS= read -r l; do note "tree: $l"; done; exit 1; }
 
           extract() {
