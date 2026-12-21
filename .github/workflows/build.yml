@@ -79,10 +79,10 @@ jobs:
     needs: checks
     runs-on: ubuntu-24.04
     env:
-      # Override with repo variable KERNEL_REPO_URL if the pinned source
-      # moves. The historical sony-jaguar-devs URL returns 404 at the
-      # time of writing; this job then fails loudly at clone (by design).
-      KERNEL_REPO_URL: ${{ vars.KERNEL_REPO_URL || 'https://github.com/sony-jaguar-devs/ps4-linux.git' }}
+      # The pinned commit be8199c... also exists in crashniels/linux
+      # (the historical sony-jaguar-devs URL returns 404). Override with
+      # repo variable KERNEL_REPO_URL if the source moves again.
+      KERNEL_REPO_URL: ${{ vars.KERNEL_REPO_URL || 'https://github.com/crashniels/linux.git' }}
     steps:
       - uses: actions/checkout@v4
       - name: Install kernel build dependencies
@@ -123,7 +123,7 @@ jobs:
       - name: Explain clone failures
         if: failure()
         run: |
-          echo "::error::Kernel job failed. If cloning failed with 404, the pinned PS4 kernel source (sony-jaguar-devs/ps4-linux @ $KERNEL_COMMIT) is unavailable; mirror it and set repo variable KERNEL_REPO_URL. See docs/HWDECODE.md."
+          echo "::error::Kernel job failed. If cloning failed, check KERNEL_REPO_URL contains commit $KERNEL_COMMIT (default https://github.com/crashniels/linux.git). See docs/HWDECODE.md."
           echo "Kernel source: $KERNEL_REPO_URL @ $KERNEL_COMMIT" >> "$GITHUB_STEP_SUMMARY"
 
   mesa-vaapi:
@@ -151,12 +151,22 @@ jobs:
           test -f build/mesa/meson.build
       - name: Build radeonsi VA driver
         run: |
-          meson setup build/mesa-build build/mesa \
+          CODECS="h264dec,mpeg2dec,mpeg4dec,vc1dec,vp9dec,jpegdec"
+          if ! meson setup build/mesa-build build/mesa \
             -Dgallium-drivers=radeonsi \
             -Dgallium-va=enabled \
-            -Dvulkan-drivers=
-          ninja -C build/mesa-build src/gallium/drivers/radeonsi/libmesa_radeonsi.la 2>/dev/null || \
-            ninja -C build/mesa-build
+            -Dvideo-codecs="$CODECS" \
+            -Dvulkan-drivers=; then
+            echo "meson setup with -Dgallium-va failed (option may not exist in Mesa 24.0.8); tail of log:"
+            tail -n 40 build/mesa-build/meson-logs/meson-log.txt 2>/dev/null || true
+            echo "Retrying without -Dgallium-va (VA follows libva detection + video-codecs)..."
+            rm -rf build/mesa-build
+            meson setup build/mesa-build build/mesa \
+              -Dgallium-drivers=radeonsi \
+              -Dvideo-codecs="$CODECS" \
+              -Dvulkan-drivers= || { tail -n 60 build/mesa-build/meson-logs/meson-log.txt 2>/dev/null || true; exit 1; }
+          fi
+          ninja -C build/mesa-build
           mkdir -p build/vaapi-host
           find build/mesa-build -name '*drv_video.so' -exec cp {} build/vaapi-host/ \;
           ls -l build/vaapi-host
@@ -242,9 +252,11 @@ jobs:
           [ -n "$asset" ] && [ "$asset" != "null" ] || { echo "FAIL: no toolchain archive asset found on latest OpenOrbis release"; exit 1; }
           echo "Toolchain asset: $asset"
           curl -fsSL -o build/toolchain/pkg.tar.gz "$asset"
-          cp build/toolchain/pkg.tar.gz build/toolchain/pkg.zip
-          unzip -q build/toolchain/pkg.zip -d build/toolchain/unpacked || tar -xf build/toolchain/pkg.zip -C build/toolchain/unpacked
+          mkdir -p build/toolchain/unpacked
+          tar -xzf build/toolchain/pkg.tar.gz -C build/toolchain/unpacked
           find build/toolchain -name PkgTool.Core -o -name create-fself | head
+          find build/toolchain -name PkgTool.Core | grep -q . || { echo "FAIL: PkgTool.Core missing after extraction"; ls -R build/toolchain/unpacked | head -n 100; exit 1; }
+          find build/toolchain -name create-fself | grep -q . || { echo "FAIL: create-fself missing after extraction"; ls -R build/toolchain/unpacked | head -n 100; exit 1; }
       - name: Clone pinned helper dependencies
         run: |
           mkdir -p build/deps

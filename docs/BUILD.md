@@ -128,7 +128,7 @@ Install the normal Linux kernel build dependencies (GCC, Make, binutils, flex,
 bison, OpenSSL development headers, libelf development headers and bc), then:
 
 ```sh
-git clone https://github.com/sony-jaguar-devs/ps4-linux.git build/deps/ps4-linux
+git clone https://github.com/crashniels/linux.git build/deps/ps4-linux  # pinned commit below also lives in the old sony-jaguar-devs repo (now 404)
 git -C build/deps/ps4-linux checkout --detach be8199c3c1617239c2b798663e86bc0dd22d2bdb
 git -C build/deps/ps4-linux apply ../../../releases/release-1.0/kernel/liverpool-primary-formats.patch
 # Optional, gated Liverpool UVD probe (default off; see HWDECODE.md):

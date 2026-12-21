@@ -89,17 +89,32 @@ cat >> "$WORK/android-x86_64.cross" <<EOF
 
 [built-in options]
 EOF
-meson setup "$WORK/mesa-build" "$MESA_DIR" \
+CODECS="h264dec,mpeg2dec,mpeg4dec,vc1dec,vp9dec,jpegdec"
+if ! meson setup "$WORK/mesa-build" "$MESA_DIR" \
     --cross-file "$WORK/android-x86_64.cross" \
     --prefix "$WORK/mesa-install" \
     -Dplatforms=android \
     -Dgallium-drivers=radeonsi \
     -Dgallium-va=enabled \
+    -Dvideo-codecs="$CODECS" \
     -Dvulkan-drivers= \
     -Dopengl=false -Dgbm=disabled -Degl=disabled -Dglx=disabled \
     -Dgles1=disabled -Dgles2=disabled \
-    -Dglvnd=false -Dlibunwind=false \
-    || { echo "FAIL: Mesa android meson setup failed (see log above)"; exit 1; }
+    -Dglvnd=false -Dlibunwind=false; then
+    echo "meson setup with -Dgallium-va failed; retrying without it (Mesa 24.0.8 may lack the option)"
+    rm -rf "$WORK/mesa-build"
+    meson setup "$WORK/mesa-build" "$MESA_DIR" \
+        --cross-file "$WORK/android-x86_64.cross" \
+        --prefix "$WORK/mesa-install" \
+        -Dplatforms=android \
+        -Dgallium-drivers=radeonsi \
+        -Dvideo-codecs="$CODECS" \
+        -Dvulkan-drivers= \
+        -Dopengl=false -Dgbm=disabled -Degl=disabled -Dglx=disabled \
+        -Dgles1=disabled -Dgles2=disabled \
+        -Dglvnd=false -Dlibunwind=false \
+        || { echo "FAIL: Mesa android meson setup failed both ways (see log above)"; exit 1; }
+fi
 ninja -C "$WORK/mesa-build" || { echo "FAIL: Mesa android build failed"; exit 1; }
 find "$WORK/mesa-build" -name 'radeonsi_drv_video.so' -exec cp {} "$OUT_DIR/" \;
 [ -f "$OUT_DIR/radeonsi_drv_video.so" ] || { echo "FAIL: radeonsi_drv_video.so not produced"; exit 1; }

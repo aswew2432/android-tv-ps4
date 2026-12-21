@@ -163,10 +163,10 @@ fails at code 3, in order:
 - `checks` — offline tests (`test_hwdecode.py`, shell syntax, manifest
   hashes, patch sanity).
 - `firmware` — fetches and hash-verifies the public firmware.
-- `kernel` — clones the pinned PS4 kernel (override with repo variable
-  `KERNEL_REPO_URL`; the historical `sony-jaguar-devs/ps4-linux` URL
-  currently returns 404 — restoring/mirroring that source is required
-  for this job to go green), applies the primary-formats and UVD probe
+- `kernel` — clones the pinned PS4 kernel (default
+  `https://github.com/crashniels/linux.git`, which contains the same
+  pinned commit `be8199c…` — patches were verified to apply there;
+  override with repo variable `KERNEL_REPO_URL` if it moves), applies the primary-formats and UVD probe
   patches, builds `bzImage`, uploads it as the `kernel-test` artifact.
 - `mesa-vaapi` — builds the host Mesa 24.0.8 radeonsi VA driver for the
   Step 1 Linux test.
