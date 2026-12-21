@@ -42,6 +42,13 @@ Android app (MediaCodec / Codec2 c2.ffmpeg.*)
   -> Liverpool UVD 4.2 hardware (H.264/MPEG-2/VC-1 class decode)
 ```
 
+Mesa 24.0.8's `video-codecs` option only accepts `all, all_free, vc1dec,
+h264dec, h264enc, h265dec, h265enc, av1dec, av1enc, vp9dec` — there is no
+`mpeg2dec` choice, so CI builds the VA driver with
+`-Dvideo-codecs=h264dec,vc1dec`. H.264 is the format this project needs;
+MPEG-2 hardware decode would need a newer Mesa and is not claimed here.
+Hardware HEVC/AV1/VP9 remain impossible on Liverpool (UVD 4.2).
+
 Apps never call VA-API directly. Kodi/VLC/Jellyfin/Plex benefit only
 through MediaCodec/Codec2. A direct VA-API path exists only outside
 Android (plain PS4 Linux), which is what Step 1 tests.

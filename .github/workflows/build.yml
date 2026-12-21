@@ -185,9 +185,12 @@ jobs:
           # Options differ across Mesa releases: probe meson_options.txt in the
           # checked-out tree instead of assuming a flag exists, and fall back to
           # progressively older spellings until one configures.
+          # Mesa 24.0.8 offers only: all, all_free, vc1dec, h264dec, h264enc,
+          # h265dec, h265enc, av1dec, av1enc, vp9dec (no mpeg2dec). H.264/VC-1 are
+          # the two formats Liverpool's UVD 4.2 decodes that Mesa can expose.
           opts="-Dgallium-drivers=radeonsi -Dvulkan-drivers="
           if grep -q "'video-codecs'" build/mesa/meson_options.txt; then
-            opts="$opts -Dvideo-codecs=h264dec,mpeg2dec,vc1dec"
+            opts="$opts -Dvideo-codecs=h264dec,vc1dec"
           fi
           va_flag=""
           if grep -q "'gallium-va'" build/mesa/meson_options.txt; then
@@ -197,7 +200,7 @@ jobs:
           fi
           attempts=()
           [ -n "$va_flag" ] && attempts+=("$va_flag")
-          attempts+=("" "-Dgallium-drivers=radeonsi")
+          attempts+=("" "-Dgallium-drivers=radeonsi -Dvideo-codecs=all_free")
           : > /tmp/meson-setup.log
           configured=0
           for attempt in "${attempts[@]}"; do

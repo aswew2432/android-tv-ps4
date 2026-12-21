@@ -89,7 +89,7 @@ cat >> "$WORK/android-x86_64.cross" <<EOF
 
 [built-in options]
 EOF
-CODECS="h264dec,mpeg2dec,vc1dec"
+CODECS="h264dec,vc1dec"
 if ! meson setup "$WORK/mesa-build" "$MESA_DIR" \
     --cross-file "$WORK/android-x86_64.cross" \
     --prefix "$WORK/mesa-install" \
