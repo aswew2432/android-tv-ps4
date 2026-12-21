@@ -34,8 +34,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install test tools
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends busybox-static gcc
+          for try in 1 2 3; do
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends busybox-static gcc && break
+            echo "apt attempt $try failed, retrying"; sleep 10
+          done
+          command -v busybox gcc
       - name: Shell syntax
         run: |
           for s in tools/hwdecode/*.sh \
@@ -250,6 +253,15 @@ jobs:
       - name: Download and verify base package
         run: |
           curl -fsSL -o build/base.pkg "$PKG_URL"
+          if ! echo "$PKG_SHA256  build/base.pkg" | sha256sum -c - >/dev/null 2>&1; then
+            echo "Direct download did not match the pinned hash; if this is a MediaFire page, extracting the direct link and retrying (hash still enforced)..."
+            direct=$(grep -oE 'https://download[0-9]*\.mediafire\.com/[^" ]+' build/base.pkg | head -1 || true)
+            [ -n "$direct" ] || direct=$(grep -oE 'https://[^" ]*\.mediafire\.com/[^" ]+' build/base.pkg | head -1 || true)
+            if [ -n "$direct" ]; then
+              echo "Direct link found, downloading..."
+              curl -fsSL -o build/base.pkg "$direct"
+            fi
+          fi
           size=$(stat -c %s build/base.pkg)
           [ "$size" = "$PKG_SIZE" ] || { echo "FAIL: base pkg size $size != $PKG_SIZE (set vars.PKG_URL to a direct download URL)"; exit 1; }
           echo "$PKG_SHA256  build/base.pkg" | sha256sum -c -
