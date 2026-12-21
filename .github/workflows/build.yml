@@ -87,9 +87,15 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install kernel build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential gcc make bc flex bison libelf-dev libssl-dev dwarves
+          for i in 1 2 3; do
+            sudo apt-get update -o Acquire::Retries=5 && \
+            sudo apt-get install -y --no-install-recommends \
+              build-essential gcc make bc flex bison libelf-dev libssl-dev dwarves && exit 0
+            echo "::warning::APT: kernel dependency install failed (attempt $i); retrying"
+            sleep $((i * 20))
+          done
+          echo "::error::APT: kernel build dependencies could not be installed after 3 attempts"
+          exit 1
       - name: Clone pinned PS4 kernel
         run: |
           mkdir -p build/deps
@@ -188,7 +194,10 @@ jobs:
           # Mesa 24.0.8 offers only: all, all_free, vc1dec, h264dec, h264enc,
           # h265dec, h265enc, av1dec, av1enc, vp9dec (no mpeg2dec). H.264/VC-1 are
           # the two formats Liverpool's UVD 4.2 decodes that Mesa can expose.
-          opts="-Dgallium-drivers=radeonsi -Dvulkan-drivers="
+          # Ubuntu 24.04 ships no wayland-egl-backend.pc, so the default wayland
+          # platform breaks configuration; an X11-only VA build needs neither
+          # wayland nor a display server.
+          opts="-Dgallium-drivers=radeonsi -Dvulkan-drivers= -Dplatforms=x11"
           if grep -q "'video-codecs'" build/mesa/meson_options.txt; then
             opts="$opts -Dvideo-codecs=h264dec,vc1dec"
           fi
@@ -200,7 +209,7 @@ jobs:
           fi
           attempts=()
           [ -n "$va_flag" ] && attempts+=("$va_flag")
-          attempts+=("" "-Dgallium-drivers=radeonsi -Dvideo-codecs=all_free")
+          attempts+=("" "-Dgallium-drivers=radeonsi -Dvideo-codecs=all_free -Dplatforms=x11" "-Dgallium-drivers=radeonsi -Dplatforms=" )
           : > /tmp/meson-setup.log
           configured=0
           for attempt in "${attempts[@]}"; do
@@ -382,11 +391,16 @@ jobs:
           fi
           # PkgTool.Core 0.2.231 bundles a .NET runtime that aborts with
           # "No usable version of libssl was found" on Ubuntu 24.04 (libssl3 only).
-          for base in http://security.ubuntu.com/ubuntu/pool/main/o/openssl                       http://archive.ubuntu.com/ubuntu/pool/main/o/openssl; do
-            deb=$(curl -fsSL --max-time 60 "$base/" 2>/dev/null | grep -o 'libssl1\.1_[^"]*_amd64\.deb' | sort -u | tail -1) || true
+          sudo add-apt-repository -y "deb http://security.ubuntu.com/ubuntu focal-security main" >/dev/null 2>&1 || true
+          sudo apt-get update -o Acquire::Retries=3 >/dev/null 2>&1 || true
+          sudo apt-get install -y --no-install-recommends libssl1.1 >/dev/null 2>&1 && \
+            { echo "::notice::PKGTOOL: libssl1.1 installed from focal-security"; exit 0; } || true
+          for base in https://security.ubuntu.com/ubuntu/pool/main/o/openssl \
+                      https://archive.ubuntu.com/ubuntu/pool/main/o/openssl; do
+            deb=$(curl -fsSL --max-time 60 "$base/" 2>/dev/null | grep -o 'libssl1\.1_[0-9][^"]*_amd64\.deb' | sort -u | tail -1) || true
             [ -n "${deb:-}" ] || continue
-            if curl -fsSL --max-time 120 -o /tmp/libssl11.deb "$base/$deb"; then
-              sudo dpkg -i /tmp/libssl11.deb && { echo "installed $deb"; exit 0; }
+            if curl -fsSL --max-time 120 -o /tmp/libssl11.deb "$base/$deb" && sudo dpkg -i /tmp/libssl11.deb >/dev/null 2>&1; then
+              echo "::notice::PKGTOOL: installed $deb"; exit 0
             fi
           done
           echo "::warning::PKGTOOL: could not install libssl1.1; the bundled PkgTool.Core may abort"
@@ -446,7 +460,7 @@ jobs:
           ok=0
           for pt in "${cands[@]}"; do
             rm -rf build/extracted
-            if extract "$pt"; then ok=1; echo "PKGTOOL: used $pt"; break; fi
+            if extract "$pt"; then ok=1; echo "::notice::PKGTOOL: used $pt"; break; fi
           done
           [ $ok -eq 1 ] || { note "every PkgTool.Core candidate failed"; exit 1; }
 
@@ -459,8 +473,19 @@ jobs:
         run: |
           chmod +x tools/hwdecode/fetch-firmware.sh
           mkdir -p build/additions
-          tools/hwdecode/fetch-firmware.sh build/additions
-          python3 tools/hwdecode/prepare-additions.py --assets "$ASSETS" --out build/additions
+          echo "ASSETS dir: $ASSETS"
+          ls -l "$ASSETS" | head -n 20 | while IFS= read -r l; do echo "::notice::ASSETS: $l"; done
+          if ! tools/hwdecode/fetch-firmware.sh build/additions > /tmp/add-fw.log 2>&1; then
+            echo "::error::ADDITIONS: public firmware fetch/verify failed"
+            tail -n 4 /tmp/add-fw.log | while IFS= read -r l; do echo "::error::ADDITIONS: $l"; done
+            exit 1
+          fi
+          if ! python3 tools/hwdecode/prepare-additions.py --assets "$ASSETS" --out build/additions > /tmp/add.log 2>&1; then
+            echo "::error::ADDITIONS: prepare-additions.py failed"
+            tail -n 6 /tmp/add.log | while IFS= read -r l; do echo "::error::ADDITIONS: $l"; done
+            exit 1
+          fi
+          tail -n 4 /tmp/add.log | while IFS= read -r l; do echo "::notice::ADDITIONS: $l"; done
       - name: Repack runtime with UVD diagnostics + firmware
         run: |
           python3 releases/release-1.0/repack-runtime.py \
