@@ -236,7 +236,14 @@ jobs:
       - name: Attempt Android VA build
         run: |
           chmod +x tools/hwdecode/build-vaapi-android.sh
-          tools/hwdecode/build-vaapi-android.sh build/mesa build/libva-src build/vaapi-android
+          set +e
+          tools/hwdecode/build-vaapi-android.sh build/mesa build/libva-src build/vaapi-android 2>&1 | tee /tmp/androidva.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            echo "::warning::ANDROIDVA: best-effort Bionic VA build failed (rc=$rc); Android remains on software decode."
+            grep -E 'error:|ERROR|FAILED|not found' /tmp/androidva.log | head -n 5 | while read -r line; do echo "::error::ANDROIDVA: $line"; done
+            tail -n 5 /tmp/androidva.log | while read -r line; do echo "::error::ANDROIDVA-TAIL: $line"; done
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: mesa-vaapi-android
@@ -333,10 +340,35 @@ jobs:
           echo "$EXP_SHA  build/base.pkg" | sha256sum -c -
       - name: Extract assets with PkgTool.Core
         run: |
-          PKGTOOL=$(find build/toolchain -name PkgTool.Core | head -1)
-          [ -n "$PKGTOOL" ] || { echo "FAIL: PkgTool.Core not found in toolchain"; exit 1; }
-          chmod +x "$PKGTOOL" || true
-          DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 "$PKGTOOL" pkg_extract build/base.pkg build/extracted
+          set -uo pipefail
+          export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 DOTNET_ROLL_FORWARD=Major
+          # OpenOrbis ships LibOrbisPkg's PkgTool.Core; layout/executability varies by
+          # release (self-contained apphost vs framework-dependent dll), so probe both.
+          PT=$(find build/toolchain -type f -name 'PkgTool.Core' | head -1)
+          [ -n "$PT" ] || PT=$(find build/toolchain -type f -name 'PkgTool.Core.dll' | head -1)
+          [ -n "$PT" ] || { echo "::error::PKGTOOL: no PkgTool.Core file in toolchain"; find build/toolchain -maxdepth 5 | head -n 40; exit 1; }
+          chmod +x "$PT" 2>/dev/null || true
+          echo "PKGTOOL: $PT"
+          file "$PT" || true
+          ls -l "$PT" || true
+          pkgtool() {
+            if [ "${PT##*.}" = dll ]; then dotnet "$PT" "$@"; return $?; fi
+            "$PT" "$@" > /tmp/pkgtool.log 2>&1
+            rc=$?
+            cat /tmp/pkgtool.log
+            if [ $rc -ne 0 ] && grep -qiE 'exec format|cannot execute|Permission denied|no such file|install .NET|dotnet' /tmp/pkgtool.log; then
+              dll="$(dirname "$PT")/PkgTool.Core.dll"
+              if [ -f "$dll" ]; then
+                echo "PKGTOOL: falling back to dotnet $dll"
+                dotnet "$dll" "$@" && return 0
+                rc=$?
+              fi
+              echo "::error::PKGTOOL: could not run $PT (rc=$rc); $(head -n 3 /tmp/pkgtool.log | tr '\n' ' ')"
+              ls -l "$(dirname "$PT")" | head -n 20
+            fi
+            return $rc
+          }
+          pkgtool pkg_extract build/base.pkg build/extracted
           ASSETS=$(dirname "$(find build/extracted -name system.sfs | head -1)")
           [ -n "$ASSETS" ] && [ -f "$ASSETS/bzImage" ] || { echo "FAIL: extracted assets not found"; exit 1; }
           echo "ASSETS=$ASSETS" >> "$GITHUB_ENV"
