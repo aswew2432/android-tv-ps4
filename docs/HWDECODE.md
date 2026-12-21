@@ -80,14 +80,48 @@ public firmware. **Do not edit Android yet.**
    # copy ./additions/lib/firmware/amdgpu/bonaire_uvd.bin to the console
    ```
 
-2. Boot the test kernel with the probe parameter. With this project's
-   loader that means appending `amdgpu.ps4_uvd=1` to
-   `/user/app/ps4-android/boot/bootargs.txt` (VERIFY exact path on your
-   install via FTP) and replacing `bzImage` with the CI test kernel —
-   or use your normal PS4 Linux boot method with the same parameter.
-   **Rollback is removing that one word.** If the screen stays black,
-   power off with the power button, remove the parameter, boot again:
-   you are back on the stock kernel path.
+2. Boot a kernel that has the probe, with `amdgpu.ps4_uvd=1` on its
+   command line. Do this on a plain PS4 Linux install (Strawberry USB,
+   SSH, or any distro you already boot): install the CI `bzImage` as
+   that system's kernel, add the parameter to its bootloader entry, put
+   the firmware under `/lib/firmware`, boot. **Rollback is nothing at
+   all** — the Android install and its data are untouched, and the
+   parameter disappears with the next boot of your normal kernel.
+
+   **You cannot do this by FTP inside Android TV on a released 1.1
+   package.** Three checks in the shipped loader make an in-place swap
+   impossible, and a swap looks like a normal failed start rather than
+   an error you can read:
+
+   - `source/boot-payload.c` maps the kernel with an exact size
+     (`image("/user/app/ps4-android/boot/bzImage", &kernel,
+     ATV_KERNEL_BYTES)`); a different build fails with `rc=-2` before
+     anything is loaded, and the post-load check requires
+     `report.image_crc32 == ATV_KERNEL_CRC32` (`rc=-106`).
+   - Both constants are baked into the payload when the package is
+     built (`boot-inputs.h`, generated from the asset sizes by
+     `build-release.py`), so they only match the kernel shipped in that
+     package.
+   - `source/install-prebuilt.c` (`install_boot()`) byte-compares every
+     boot file — `bzImage`, `initramfs.cpio.xz`, `bootargs.txt`,
+     `vram.txt`, `bzImage-baikal` — against the package copy at each
+     launch and rewrites the ones that differ, so an FTP-edited
+     `bootargs.txt` is reverted too.
+
+   Testing inside Android therefore needs a package rebuilt with the
+   test kernel and the parameter. CI can do that on request:
+   **Actions → build → Run workflow → `uvd_test` = true** (with
+   `PKG_URL` set, see the CI section below). That run builds
+   `build/runtime/assets/bootargs.txt` with `amdgpu.ps4_uvd=1`
+   appended, swaps in the CI kernel, marks the output
+   `TEST-BUILD-uvd.txt`, and is barred from the release job by
+   `inputs.uvd_test != true`. It is a test artifact: never distributed,
+   never installed on a console that is not part of the test, and the
+   probe is still fail-soft (no firmware or a rejected firmware only
+   costs you software decode). Undo it by reinstalling the stock 1.1
+   `.pkg`: delete the app from the PS4 home screen first (Android data
+   lives in `/user/app/ps4-android` and is kept), then install 1.1
+   again.
 
 3. In the Linux shell, run the proof test (install `ffmpeg` and
    `vainfo`/`libva-mesa-driver` from your distro if missing):
