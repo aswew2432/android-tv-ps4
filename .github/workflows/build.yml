@@ -194,10 +194,10 @@ jobs:
           # Mesa 24.0.8 offers only: all, all_free, vc1dec, h264dec, h264enc,
           # h265dec, h265enc, av1dec, av1enc, vp9dec (no mpeg2dec). H.264/VC-1 are
           # the two formats Liverpool's UVD 4.2 decodes that Mesa can expose.
-          # Ubuntu 24.04 ships no wayland-egl-backend.pc, so the default wayland
-          # platform breaks configuration; an X11-only VA build needs neither
-          # wayland nor a display server.
-          opts="-Dgallium-drivers=radeonsi -Dvulkan-drivers= -Dplatforms=x11"
+          # Only the VA state tracker is wanted. Building no window system and no
+          # GL avoids Ubuntu 24.04 gaps (no wayland-egl-backend.pc, no xext.pc)
+          # and the "Cannot build GLX support without X11 platform support" trap.
+          opts="-Dgallium-drivers=radeonsi -Dvulkan-drivers= -Dplatforms= -Dglx=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dgbm=disabled"
           if grep -q "'video-codecs'" build/mesa/meson_options.txt; then
             opts="$opts -Dvideo-codecs=h264dec,vc1dec"
           fi
@@ -209,7 +209,7 @@ jobs:
           fi
           attempts=()
           [ -n "$va_flag" ] && attempts+=("$va_flag")
-          attempts+=("" "-Dgallium-drivers=radeonsi -Dvideo-codecs=all_free -Dplatforms=x11" "-Dgallium-drivers=radeonsi -Dplatforms=" )
+          attempts+=("" "-Dgallium-drivers=radeonsi -Dvulkan-drivers= -Dvideo-codecs=all_free -Dplatforms= -Dglx=disabled" )
           : > /tmp/meson-setup.log
           configured=0
           for attempt in "${attempts[@]}"; do
@@ -365,25 +365,36 @@ jobs:
               direct="$PKG_URL"
               ;;
           esac
-          if [ -n "$direct" ]; then
-            diag "downloading direct link: $direct"
-            curl -fL --retry 3 --retry-delay 5 -A "$UA" -b /tmp/mf.cookies -o build/base.pkg "$direct" || { diag "FAIL: direct download failed"; exit 1; }
-          elif [ "$PKG_URL" = "$DEFAULT_MF" ]; then
-            diag "MediaFire page unreachable from this runner; falling back to upstream v1.0 parts on GitHub releases (pinned hash enforced)"
-            curl -fL --retry 3 --retry-delay 5 -o build/base.pkg.part1 "https://github.com/odiecay/android-tv-ps4/releases/download/v1.0/Android-TV-for-PS4.pkg.part1" || { diag "FAIL: part1 download failed"; exit 1; }
-            curl -fL --retry 3 --retry-delay 5 -o build/base.pkg.part2 "https://github.com/odiecay/android-tv-ps4/releases/download/v1.0/Android-TV-for-PS4.pkg.part2" || { diag "FAIL: part2 download failed"; exit 1; }
-            cat build/base.pkg.part1 build/base.pkg.part2 > build/base.pkg
-            EXP_SHA="5564ccb30329123407ad03769732c0c4fc4e63084b1795d7fc7faf04dcf8ff25"
-            EXP_SIZE="3108306944"
-            diag "joined upstream v1.0 parts; verifying against pinned v1.0 hash"
-          else
+          # The 3.12 GiB base image is only published on MediaFire (GitHub caps
+          # release assets at 2 GiB), and MediaFire answers 403 to hosted runners.
+          # Try the public links API as well, then stop honestly instead of
+          # substituting a different base: upstream v1.0 has no mt7668-wifi.tar.gz
+          # or bzImage-baikal and none of the pinned v1.1 asset hashes.
+          if [ -z "$direct" ] && [ "$PKG_URL" = "$DEFAULT_MF" ]; then
+            for api in "https://www.mediafire.com/api/1.5/file/get_links.php?quick_key=5d0fd8diux8xvii&link_type=direct&response_format=json" \
+                       "https://www.mediafire.com/api/file/get_links.php?quick_key=5d0fd8diux8xvii&link_type=direct&response_format=json"; do
+              api_code=$(curl -sSL -A "$UA" -o /tmp/mf.json -w "%{http_code}" "$api" || echo CURLERR)
+              direct=$(grep -oE '"direct_download":"[^"]*"' /tmp/mf.json 2>/dev/null | head -1 | sed -e 's/.*"https:/https:/' -e 's|\\/|/|g' -e 's/"$//' || true)
+              diag "links api http=$api_code direct=$([ -n "$direct" ] && echo yes || echo no)"
+              [ -n "$direct" ] && break
+            done
+          fi
+          if [ -z "$direct" ]; then
+            if [ "$PKG_URL" = "$DEFAULT_MF" ]; then
+              diag "base image not reachable from this runner (MediaFire 403); set vars.PKG_URL to a direct mirror to build a .pkg here"
+              echo "BASE_UNAVAILABLE=1" >> "$GITHUB_ENV"
+              exit 0
+            fi
             diag "FAIL: no direct link extracted and PKG_URL is custom (set vars.PKG_URL to a direct download URL)"
             exit 1
           fi
+          diag "downloading direct link: $direct"
+          curl -fL --retry 3 --retry-delay 5 -A "$UA" -b /tmp/mf.cookies -o build/base.pkg "$direct" || { diag "FAIL: direct download failed"; exit 1; }
           size=$(stat -c %s build/base.pkg)
           [ "$size" = "$EXP_SIZE" ] || { diag "FAIL: size $size != $EXP_SIZE sha=$(sha256sum build/base.pkg | cut -d' ' -f1)"; exit 1; }
           echo "$EXP_SHA  build/base.pkg" | sha256sum -c -
       - name: Provide OpenSSL 1.1 for PkgTool.Core (.NET self-contained apphost)
+        if: env.BASE_UNAVAILABLE != '1'
         continue-on-error: true
         run: |
           if ldconfig -p | grep -q 'libssl\.so\.1\.1'; then
@@ -405,6 +416,7 @@ jobs:
           done
           echo "::warning::PKGTOOL: could not install libssl1.1; the bundled PkgTool.Core may abort"
       - name: Extract assets with PkgTool.Core
+        if: env.BASE_UNAVAILABLE != '1'
         run: |
           set -uo pipefail
           note() { echo "::error::PKGTOOL: $*"; }
@@ -470,6 +482,7 @@ jobs:
           echo "ASSETS=$ASSETS" >> "$GITHUB_ENV"
           ls "$ASSETS"
       - name: Assemble runtime additions (firmware + base files)
+        if: env.BASE_UNAVAILABLE != '1'
         run: |
           chmod +x tools/hwdecode/fetch-firmware.sh
           mkdir -p build/additions
@@ -487,18 +500,21 @@ jobs:
           fi
           tail -n 4 /tmp/add.log | while IFS= read -r l; do echo "::notice::ADDITIONS: $l"; done
       - name: Repack runtime with UVD diagnostics + firmware
+        if: env.BASE_UNAVAILABLE != '1'
         run: |
           python3 releases/release-1.0/repack-runtime.py \
             --assets "$ASSETS" \
             --output build/runtime/assets \
             --additions build/additions
       - name: Use test kernel when available
+        if: env.BASE_UNAVAILABLE != '1'
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           name: kernel-test
           path: build/kernel-test
       - name: Swap in test kernel bzImage if present
+        if: env.BASE_UNAVAILABLE != '1'
         run: |
           if [ -f build/kernel-test/bzImage ]; then
             cp build/kernel-test/bzImage build/runtime/assets/bzImage
@@ -507,6 +523,7 @@ jobs:
             echo "No test kernel artifact; keeping pinned base bzImage."
           fi
       - name: Prepare build inputs
+        if: env.BASE_UNAVAILABLE != '1'
         run: |
           SDK=$(dirname "$(find build/toolchain -name create-fself | head -1)/..")
           [ -n "$SDK" ] || { echo "FAIL: OpenOrbis SDK not found"; exit 1; }
@@ -518,6 +535,7 @@ jobs:
             --payload-sdk build/deps/payload-sdk \
             --output build/prepared
       - name: Build .pkg (docs/BUILD.md)
+        if: env.BASE_UNAVAILABLE != '1'
         run: |
           python3 releases/release-1.0/build-release.py \
             --sdk "$SDK" \
@@ -530,6 +548,7 @@ jobs:
             --build build/package \
             --output build/dist
       - name: Fail if no .pkg produced
+        if: env.BASE_UNAVAILABLE != '1'
         run: |
           ls -l build/dist/ || true
           compgen -G "build/dist/*.pkg" > /dev/null || { echo "FAIL: no .pkg produced in build/dist"; exit 1; }
@@ -544,6 +563,22 @@ jobs:
             build/dist/validation.txt
           if-no-files-found: error
           retention-days: 90
+      - name: Report unavailable base image
+        if: env.BASE_UNAVAILABLE == '1'
+        run: |
+          echo "::warning::PKGDL: base image not fetchable from this runner, so no .pkg was built in this run. Kernel, UVD firmware and host Mesa VA artifacts are still valid. Set repository variable PKG_URL to a direct mirror of Android-TV-for-PS4-1.1-b132.pkg ($PKG_SIZE bytes, SHA256 $PKG_SHA256) or build locally per docs/BUILD.md."
+          {
+            echo "## Package build blocked (base image unavailable)"
+            echo
+            echo "MediaFire returns HTTP 403 to GitHub-hosted runners, and no other"
+            echo "public host carries the 3.12 GiB base image."
+            echo
+            echo "To build the \`.pkg\` in CI, set the repository variable \`PKG_URL\`"
+            echo "to a direct download URL. Required: $PKG_SIZE bytes,"
+            echo "SHA256 \`$PKG_SHA256\`."
+            echo
+            echo "Otherwise build locally: docs/BUILD.md."
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload logs on failure
         if: failure()
         uses: actions/upload-artifact@v4

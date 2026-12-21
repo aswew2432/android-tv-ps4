@@ -184,6 +184,20 @@ fails at code 3, in order:
   `docs/DOWNLOAD.md`, SHA256-verified), asset extraction, runtime
   repack with additions, `build-release.py`. **Fails if no `.pkg` is
   produced.** Uploads the `.pkg`, checksums and logs as artifacts.
+
+  MediaFire answers **HTTP 403 to GitHub-hosted runners**, and the 3.12 GiB
+  base image has no other public host (GitHub caps release assets at 2 GiB),
+  so a hosted run cannot fetch it. The job no longer substitutes the
+  upstream 1.0 package: that base ships no `mt7668-wifi.tar.gz` or
+  `bzImage-baikal`, and none of its asset hashes match the pinned 1.1
+  values in `runtime-inputs.json`. When the default MediaFire URL is
+  unreachable the job records `BASE_UNAVAILABLE`, skips the packaging
+  steps, and finishes with a warning plus a step summary. Set the
+  repository variable `PKG_URL` to a direct mirror of
+  `Android-TV-for-PS4-1.1-b132.pkg` (3,123,380,224 bytes, SHA256
+  `092b97255e12e6a6fbe4049b170c3a32acf0c9ecf2b6574c46deb48d8ae67286`) to
+  build the `.pkg` in CI, or build locally per `docs/BUILD.md`. Kernel,
+  UVD firmware and host Mesa VA artifacts are unaffected either way.
 - `release` — **only on push to `main`**, and the only job with
   `permissions: contents: write`. Publishes a GitHub Release with the
   `.pkg` split into <2 GiB parts (the 3.1 GB package exceeds GitHub's
