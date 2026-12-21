@@ -56,6 +56,35 @@ jobs:
           grep -q "amdgpu.ps4_uvd" patches/liverpool-uvd-probe.patch
           cmp patches/liverpool-uvd-probe.patch \
               releases/release-1.0/kernel/liverpool-uvd-probe.patch
+      - name: Production bootargs stay default-off
+        run: |
+          # The released package must never ship amdgpu.ps4_uvd=1: the
+          # parameter belongs to manual Step 1 testing on plain PS4 Linux
+          # only. Runtime scripts may READ /proc/cmdline to report status,
+          # which is why only assignment-shaped matches are rejected.
+          fail=0
+          for f in $(git ls-files 'releases/release-1.0/runtime/*' \
+                                'releases/release-1.0/*.json' \
+                                'releases/release-1.0/assets/*' 2>/dev/null); do
+            if grep -nE '(^|[[:space:]"])(linux_)?(append|bootargs|cmdline)[^#]*amdgpu\.ps4_uvd=1' "$f" >/dev/null 2>&1; then
+              echo "::error::BOOTARGS: $f sets amdgpu.ps4_uvd=1 in a packaged file"
+              fail=1
+            fi
+          done
+          if git ls-files | grep -qE '^(releases/release-1.0/)?bootargs\.txt$'; then
+            for f in $(git ls-files | grep -E 'bootargs\.txt$'); do
+              if grep -q 'amdgpu\.ps4_uvd=1' "$f"; then
+                echo "::error::BOOTARGS: $f enables amdgpu.ps4_uvd=1"; fail=1
+              fi
+            done
+          fi
+          # The workflow itself must not inject the parameter into packaged assets.
+          if grep -nE 'cp .*bootargs|echo .*amdgpu\.ps4_uvd=1.*>.*(bootargs|runtime|assets)' .github/workflows/build.yml | grep -v '::error'; then
+            echo "::error::BOOTARGS: workflow writes amdgpu.ps4_uvd=1 into packaged assets"
+            fail=1
+          fi
+          [ $fail -eq 0 ] || exit 1
+          echo "Packaged runtime, manifests and workflow carry no amdgpu.ps4_uvd=1 assignment."
 
   firmware:
     name: public firmware fetch + verify
@@ -319,6 +348,11 @@ jobs:
     name: Android TV package (.pkg)
     needs: [checks, firmware]
     runs-on: ubuntu-24.04
+    # Consumed by `release`. Empty (not "true") whenever packaging was
+    # skipped, which keeps the release job from ever running without a
+    # real .pkg to publish.
+    outputs:
+      pkg_built: ${{ steps.pkgcheck.outputs.built }}
     env:
       # Direct-download URL for the pinned 1.1 base package. Default is
       # the MediaFire page from docs/DOWNLOAD.md; if that page does not
@@ -563,11 +597,17 @@ jobs:
             --build build/package \
             --output build/dist
       - name: Fail if no .pkg produced
+        id: pkgcheck
         if: env.BASE_UNAVAILABLE != '1'
         run: |
           ls -l build/dist/ || true
           compgen -G "build/dist/*.pkg" > /dev/null || { echo "FAIL: no .pkg produced in build/dist"; exit 1; }
+          PKG=$(compgen -G "build/dist/*.pkg" | head -1)
+          size=$(stat -c %s "$PKG")
+          # A truncated or placeholder file must never reach the release job.
+          [ "$size" -ge 1000000000 ] || { echo "::error::PKG: $PKG is only $size bytes; refusing to treat it as a build"; exit 1; }
           sha256sum build/dist/*.pkg | tee build/dist/SHA256SUMS.txt
+          echo "built=true" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         if: env.BASE_UNAVAILABLE != '1'
         with:
@@ -611,7 +651,10 @@ jobs:
     # Kernel artifact is attached when available; a kernel-source
     # outage must not block publishing the .pkg built from pinned assets.
     needs: [package]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Runs only on main AND only when the package job actually produced a
+    # verified .pkg. With BASE_UNAVAILABLE set, pkg_built is empty, so this
+    # job is skipped: no release, no tag, no artifacts.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.package.outputs.pkg_built == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -621,6 +664,14 @@ jobs:
         with:
           name: Android-TV-for-PS4-pkg
           path: build/dist
+      - name: Verify the .pkg before publishing
+        run: |
+          PKG=$(find build/dist -name '*.pkg' | head -1)
+          [ -n "$PKG" ] || { echo "::error::RELEASE: no .pkg artifact; refusing to publish"; exit 1; }
+          size=$(stat -c %s "$PKG")
+          echo "Releasing $PKG ($size bytes)"
+          [ "$size" -ge 1000000000 ] || { echo "::error::RELEASE: $PKG is only $size bytes; refusing to publish"; exit 1; }
+          echo "RELEASE_PKG=$PKG" >> "$GITHUB_ENV"
       - name: Split .pkg for GitHub's 2 GiB asset limit
         run: |
           mkdir -p build/release
