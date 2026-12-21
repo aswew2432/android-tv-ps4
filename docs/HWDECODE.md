@@ -42,6 +42,13 @@ Android app (MediaCodec / Codec2 c2.ffmpeg.*)
   -> Liverpool UVD 4.2 hardware (H.264/MPEG-2/VC-1 class decode)
 ```
 
+Mesa 24.0.8's `video-codecs` option only accepts `all, all_free, vc1dec,
+h264dec, h264enc, h265dec, h265enc, av1dec, av1enc, vp9dec` — there is no
+`mpeg2dec` choice, so CI builds the VA driver with
+`-Dvideo-codecs=h264dec,vc1dec`. H.264 is the format this project needs;
+MPEG-2 hardware decode would need a newer Mesa and is not claimed here.
+Hardware HEVC/AV1/VP9 remain impossible on Liverpool (UVD 4.2).
+
 Apps never call VA-API directly. Kodi/VLC/Jellyfin/Plex benefit only
 through MediaCodec/Codec2. A direct VA-API path exists only outside
 Android (plain PS4 Linux), which is what Step 1 tests.
@@ -163,13 +170,26 @@ fails at code 3, in order:
 - `checks` — offline tests (`test_hwdecode.py`, shell syntax, manifest
   hashes, patch sanity).
 - `firmware` — fetches and hash-verifies the public firmware.
-- `kernel` — clones the pinned PS4 kernel (override with repo variable
-  `KERNEL_REPO_URL`; the historical `sony-jaguar-devs/ps4-linux` URL
-  currently returns 404 — restoring/mirroring that source is required
-  for this job to go green), applies the primary-formats and UVD probe
-  patches, builds `bzImage`, uploads it as the `kernel-test` artifact.
+- `kernel` — **fetch by SHA, not clone**: the pinned commit
+  `be8199c3c1617239c2b798663e86bc0dd22d2bdb` in
+  `https://github.com/crashniels/linux.git` (default; override with repo
+  variable `KERNEL_REPO_URL`) is not reachable from any branch tip, so a
+  clone plus checkout fails. The job runs `git init`, `git remote add`,
+  `git fetch --depth 1 origin <sha>` (~90 s) and checks out `FETCH_HEAD`,
+  applies the primary-formats and UVD probe patches with plain
+  `git apply` (both were regenerated with exact context for this tree;
+  `git apply` has no fuzz tolerance), builds `bzImage`, and uploads it as
+  the `kernel-test` artifact. Verified green in CI.
 - `mesa-vaapi` — builds the host Mesa 24.0.8 radeonsi VA driver for the
-  Step 1 Linux test.
+  Step 1 Linux test and uploads `build/vaapi-host/` (contains
+  `radeonsi_drv_video.so`). Verified green in CI with this exact recipe:
+  `-Dgallium-drivers=radeonsi -Dvulkan-drivers= -Dplatforms=x11
+  -Dglx=disabled -Dvideo-codecs=h264dec,vc1dec`. Ubuntu 24.04 needs the
+  full X11/XCB development set (`libxcb-dri2-0-dev`, `libxcb-glx0-dev`,
+  `libx11-xcb-dev`, `libxext-dev`, …) and offers no
+  `wayland-egl-backend.pc`, hence the X11-only, GLX-off configuration.
+  Mesa 24.0 still refuses to build DRI drivers with no windowing system,
+  and an empty `-Dplatforms=` therefore fails.
 - `mesa-vaapi-android` — best-effort, non-gating attempt at Bionic VA
   libraries (see Step 2.3).
 - `package` — follows `docs/BUILD.md`: pinned deps, base PKG download
@@ -177,6 +197,20 @@ fails at code 3, in order:
   `docs/DOWNLOAD.md`, SHA256-verified), asset extraction, runtime
   repack with additions, `build-release.py`. **Fails if no `.pkg` is
   produced.** Uploads the `.pkg`, checksums and logs as artifacts.
+
+  MediaFire answers **HTTP 403 to GitHub-hosted runners**, and the 3.12 GiB
+  base image has no other public host (GitHub caps release assets at 2 GiB),
+  so a hosted run cannot fetch it. The job no longer substitutes the
+  upstream 1.0 package: that base ships no `mt7668-wifi.tar.gz` or
+  `bzImage-baikal`, and none of its asset hashes match the pinned 1.1
+  values in `runtime-inputs.json`. When the default MediaFire URL is
+  unreachable the job records `BASE_UNAVAILABLE`, skips the packaging
+  steps, and finishes with a warning plus a step summary. Set the
+  repository variable `PKG_URL` to a direct mirror of
+  `Android-TV-for-PS4-1.1-b132.pkg` (3,123,380,224 bytes, SHA256
+  `092b97255e12e6a6fbe4049b170c3a32acf0c9ecf2b6574c46deb48d8ae67286`) to
+  build the `.pkg` in CI, or build locally per `docs/BUILD.md`. Kernel,
+  UVD firmware and host Mesa VA artifacts are unaffected either way.
 - `release` — **only on push to `main`**, and the only job with
   `permissions: contents: write`. Publishes a GitHub Release with the
   `.pkg` split into <2 GiB parts (the 3.1 GB package exceeds GitHub's

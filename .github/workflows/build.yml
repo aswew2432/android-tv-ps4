@@ -56,6 +56,35 @@ jobs:
           grep -q "amdgpu.ps4_uvd" patches/liverpool-uvd-probe.patch
           cmp patches/liverpool-uvd-probe.patch \
               releases/release-1.0/kernel/liverpool-uvd-probe.patch
+      - name: Production bootargs stay default-off
+        run: |
+          # The released package must never ship amdgpu.ps4_uvd=1: the
+          # parameter belongs to manual Step 1 testing on plain PS4 Linux
+          # only. Runtime scripts may READ /proc/cmdline to report status,
+          # which is why only assignment-shaped matches are rejected.
+          fail=0
+          for f in $(git ls-files 'releases/release-1.0/runtime/*' \
+                                'releases/release-1.0/*.json' \
+                                'releases/release-1.0/assets/*' 2>/dev/null); do
+            if grep -nE '(^|[[:space:]"])(linux_)?(append|bootargs|cmdline)[^#]*amdgpu\.ps4_uvd=1' "$f" >/dev/null 2>&1; then
+              echo "::error::BOOTARGS: $f sets amdgpu.ps4_uvd=1 in a packaged file"
+              fail=1
+            fi
+          done
+          if git ls-files | grep -qE '^(releases/release-1.0/)?bootargs\.txt$'; then
+            for f in $(git ls-files | grep -E 'bootargs\.txt$'); do
+              if grep -q 'amdgpu\.ps4_uvd=1' "$f"; then
+                echo "::error::BOOTARGS: $f enables amdgpu.ps4_uvd=1"; fail=1
+              fi
+            done
+          fi
+          # The workflow itself must not inject the parameter into packaged assets.
+          if grep -nE 'cp .*bootargs|echo .*amdgpu\.ps4_uvd=1.*>.*(bootargs|runtime|assets)' .github/workflows/build.yml | grep -v '::error'; then
+            echo "::error::BOOTARGS: workflow writes amdgpu.ps4_uvd=1 into packaged assets"
+            fail=1
+          fi
+          [ $fail -eq 0 ] || exit 1
+          echo "Packaged runtime, manifests and workflow carry no amdgpu.ps4_uvd=1 assignment."
 
   firmware:
     name: public firmware fetch + verify
@@ -79,22 +108,38 @@ jobs:
     needs: checks
     runs-on: ubuntu-24.04
     env:
-      # Override with repo variable KERNEL_REPO_URL if the pinned source
-      # moves. The historical sony-jaguar-devs URL returns 404 at the
-      # time of writing; this job then fails loudly at clone (by design).
-      KERNEL_REPO_URL: ${{ vars.KERNEL_REPO_URL || 'https://github.com/sony-jaguar-devs/ps4-linux.git' }}
+      # The pinned commit be8199c... also exists in crashniels/linux
+      # (the historical sony-jaguar-devs URL returns 404). Override with
+      # repo variable KERNEL_REPO_URL if the source moves again.
+      KERNEL_REPO_URL: ${{ vars.KERNEL_REPO_URL || 'https://github.com/crashniels/linux.git' }}
     steps:
       - uses: actions/checkout@v4
       - name: Install kernel build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential gcc make bc flex bison libelf-dev libssl-dev dwarves
+          for i in 1 2 3; do
+            sudo apt-get update -o Acquire::Retries=5 && \
+            sudo apt-get install -y --no-install-recommends \
+              build-essential gcc make bc flex bison libelf-dev libssl-dev dwarves && exit 0
+            echo "::warning::APT: kernel dependency install failed (attempt $i); retrying"
+            sleep $((i * 20))
+          done
+          echo "::error::APT: kernel build dependencies could not be installed after 3 attempts"
+          exit 1
       - name: Clone pinned PS4 kernel
         run: |
           mkdir -p build/deps
-          git clone "$KERNEL_REPO_URL" build/deps/ps4-linux
-          git -C build/deps/ps4-linux checkout --detach "$KERNEL_COMMIT"
+          rm -rf build/deps/ps4-linux
+          git init -q build/deps/ps4-linux
+          git -C build/deps/ps4-linux remote add origin "$KERNEL_REPO_URL"
+          rc=0
+          git -C build/deps/ps4-linux fetch --depth 1 origin "$KERNEL_COMMIT" 2>/tmp/kfetch.log || rc=$?
+          if [ "$rc" != 0 ]; then
+            echo "::error::KERNEL: fetch of $KERNEL_COMMIT from $KERNEL_REPO_URL failed rc=$rc"
+            tail -n 15 /tmp/kfetch.log | while IFS= read -r l; do echo "::error::KERNEL: $l"; done
+            exit 1
+          fi
+          git -C build/deps/ps4-linux checkout -q --detach FETCH_HEAD
+          git -C build/deps/ps4-linux rev-parse HEAD
       - name: Apply patches (primary formats + gated UVD probe)
         run: |
           git -C build/deps/ps4-linux apply ../../../patches/liverpool-primary-formats.patch
@@ -123,7 +168,7 @@ jobs:
       - name: Explain clone failures
         if: failure()
         run: |
-          echo "::error::Kernel job failed. If cloning failed with 404, the pinned PS4 kernel source (sony-jaguar-devs/ps4-linux @ $KERNEL_COMMIT) is unavailable; mirror it and set repo variable KERNEL_REPO_URL. See docs/HWDECODE.md."
+          echo "::error::Kernel job failed. If cloning failed, check KERNEL_REPO_URL contains commit $KERNEL_COMMIT (default https://github.com/crashniels/linux.git). See docs/HWDECODE.md."
           echo "Kernel source: $KERNEL_REPO_URL @ $KERNEL_COMMIT" >> "$GITHUB_STEP_SUMMARY"
 
   mesa-vaapi:
@@ -134,13 +179,44 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Mesa build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            meson ninja-build gcc g++ libdrm-dev libva-dev libelf-dev \
-            libexpat1-dev llvm python3-mako python3-setuptools pkg-config \
-            libgbm-dev libegl-dev libx11-dev libxcb1-dev libxcb-dri3-dev \
-            libxcb-present-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-sync-dev \
-            libxshmfence-dev libwayland-dev wayland-protocols
+          for i in 1 2 3; do
+            sudo apt-get update -o Acquire::Retries=5 && \
+            sudo apt-get install -y --no-install-recommends \
+              meson ninja-build gcc g++ pkg-config llvm libelf-dev libexpat1-dev \
+              libdrm-dev libva-dev libudev-dev libsensors-dev \
+              python3-mako python3-setuptools \
+              libx11-dev libx11-xcb-dev libxext-dev libxfixes-dev libxi-dev \
+              libxrandr-dev libxdamage-dev libxpresent-dev libxxf86vm-dev \
+              libxcb1-dev libxcb-dri2-0-dev libxcb-dri3-dev libxcb-glx0-dev \
+              libxcb-present-dev libxcb-randr0-dev libxcb-render0-dev \
+              libxcb-shape0-dev libxcb-shm0-dev libxcb-sync-dev \
+              libxcb-xfixes0-dev libxcb-xinerama0-dev libxcb-xkb-dev \
+              libxshmfence-dev libgbm-dev libegl-dev && exit 0
+            echo "::warning::APT: Mesa dependency install failed (attempt $i); retrying"
+            sleep $((i * 20))
+          done
+          echo "::error::APT: Mesa build dependencies could not be installed"
+          exit 1
+      # Optional: Mesa 24.0 needs libdrm >= 2.4.109, which Ubuntu 24.04 (2.4.120)
+      # already satisfies. Build a newer one only if the download happens to work;
+      # a mirror outage must never mask the real Mesa error.
+      - name: Best-effort newer libdrm (non-gating)
+        continue-on-error: true
+        run: |
+          pkg-config --modversion libdrm || true
+          got=0
+          curl -fsSL --max-time 180 -o /tmp/libdrm.tar.xz https://dri.freedesktop.org/libdrm/libdrm-2.4.124.tar.xz && got=1
+          if [ $got -eq 0 ]; then
+            git clone --depth 1 -b libdrm-2.4.124 https://gitlab.freedesktop.org/mesa/drm.git /tmp/libdrm-2.4.124 && got=2
+          fi
+          if [ $got -eq 1 ]; then tar -xf /tmp/libdrm.tar.xz -C /tmp; fi
+          if [ $got -eq 0 ]; then echo "::warning::LIBDRM: no newer libdrm source reachable; using distro libdrm"; exit 0; fi
+          meson setup /tmp/libdrm-build /tmp/libdrm-2.4.124 \
+            -Dintel=disabled -Dradeon=enabled -Damdgpu=enabled \
+            -Dnouveau=disabled -Dvmwgfx=disabled -Dtests=false
+          ninja -C /tmp/libdrm-build
+          sudo ninja -C /tmp/libdrm-build install
+          pkg-config --modversion libdrm
       - name: Clone Mesa pinned version
         run: |
           git clone --depth 1 --branch "mesa-$MESA_VERSION" https://gitlab.com/mesa/mesa.git build/mesa || {
@@ -151,15 +227,62 @@ jobs:
           test -f build/mesa/meson.build
       - name: Build radeonsi VA driver
         run: |
-          meson setup build/mesa-build build/mesa \
-            -Dgallium-drivers=radeonsi \
-            -Dgallium-va=enabled \
-            -Dvulkan-drivers=
-          ninja -C build/mesa-build src/gallium/drivers/radeonsi/libmesa_radeonsi.la 2>/dev/null || \
-            ninja -C build/mesa-build
+          set -o pipefail
+          # Options differ across Mesa releases: probe meson_options.txt in the
+          # checked-out tree instead of assuming a flag exists, and fall back to
+          # progressively older spellings until one configures.
+          # Mesa 24.0.8 offers only: all, all_free, vc1dec, h264dec, h264enc,
+          # h265dec, h265enc, av1dec, av1enc, vp9dec (no mpeg2dec). H.264/VC-1 are
+          # the two formats Liverpool's UVD 4.2 decodes that Mesa can expose.
+          # Only the VA state tracker is wanted, but Mesa 24.0 still requires one
+          # windowing system for its DRI drivers and Ubuntu 24.04 has no
+          # wayland-egl-backend.pc, so configure X11 and turn GLX off.
+          opts="-Dgallium-drivers=radeonsi -Dvulkan-drivers= -Dplatforms=x11 -Dglx=disabled"
+          if grep -q "'video-codecs'" build/mesa/meson_options.txt; then
+            opts="$opts -Dvideo-codecs=h264dec,vc1dec"
+          fi
+          va_flag=""
+          if grep -q "'gallium-va'" build/mesa/meson_options.txt; then
+            va_flag="-Dgallium-va=enabled"
+          elif grep -q "'va'" build/mesa/meson_options.txt; then
+            va_flag="-Dva=enabled"
+          fi
+          attempts=()
+          [ -n "$va_flag" ] && attempts+=("$va_flag")
+          attempts+=("" "-Dgallium-drivers=radeonsi -Dvulkan-drivers= -Dvideo-codecs=all_free -Dplatforms=x11 -Dglx=disabled" )
+          : > /tmp/meson-setup.log
+          configured=0
+          for attempt in "${attempts[@]}"; do
+            echo "=== meson setup attempt: $opts $attempt" | tee -a /tmp/meson-setup.log
+            rm -rf build/mesa-build
+            if meson setup build/mesa-build build/mesa $opts $attempt >> /tmp/meson-setup.log 2>&1; then
+              configured=1; echo "::notice::MESA: configured with '$opts $attempt'"; break
+            fi
+          done
+          tail -n 40 /tmp/meson-setup.log
+          [ $configured -eq 1 ] || { echo "FAIL: meson setup failed for every candidate option set"; exit 1; }
+          ninja -C build/mesa-build 2>&1 | tee /tmp/meson-build.log
           mkdir -p build/vaapi-host
           find build/mesa-build -name '*drv_video.so' -exec cp {} build/vaapi-host/ \;
           ls -l build/vaapi-host
+      - name: Surface meson errors (diagnostics)
+        if: failure()
+        run: |
+          # GitHub caps a check run at ~10 annotations, so emit the *most
+          # diagnostic* lines first (error lines, then the true tail) and keep
+          # the total small.
+          emit() { echo "::error::$1"; }
+          for f in /tmp/meson-setup.log /tmp/meson-build.log; do
+            [ -f "$f" ] || continue
+            n=$(wc -l < "$f")
+            emit "$(basename "$f"): $n lines"
+            grep -in 'error\|traceback\|exception\|not found' "$f" | tail -n 4 > /tmp/diag.txt || true
+            while IFS= read -r l; do emit "$(basename "$f") ERR: $(echo "$l" | cut -c1-220)"; done < /tmp/diag.txt
+            tail -n 4 "$f" > /tmp/tail.txt
+            while IFS= read -r l; do emit "$(basename "$f") TAIL: $(echo "$l" | cut -c1-220)"; done < /tmp/tail.txt
+          done
+          grep -in 'error\|traceback' build/mesa-build/meson-logs/meson-log.txt 2>/dev/null | tail -n 3 > /tmp/diag2.txt || true
+          while IFS= read -r l; do emit "MESON-LOG: $(echo "$l" | cut -c1-220)"; done < /tmp/diag2.txt
       - name: Fail if no VA driver
         run: |
           ls build/vaapi-host/*drv_video.so || { echo "FAIL: no radeonsi_drv_video.so built"; exit 1; }
@@ -182,9 +305,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install dependencies + NDK
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends meson ninja-build clang
-          curl -fsSL -o /tmp/ndk.zip https://dl.google.com/android/repository/android-ndk-r26c-linux.zip
+          for i in 1 2 3; do
+            sudo apt-get update -o Acquire::Retries=5 && \
+            sudo apt-get install -y --no-install-recommends meson ninja-build clang pkg-config && break
+            echo "::warning::ANDROIDVA: apt failed (attempt $i); retrying"
+            sleep $((i * 20))
+          done
+          curl -fsSL --retry 3 --retry-delay 5 -o /tmp/ndk.zip https://dl.google.com/android/repository/android-ndk-r26c-linux.zip
           unzip -q /tmp/ndk.zip -d /tmp
           echo "ANDROID_NDK_HOME=/tmp/android-ndk-r26c" >> "$GITHUB_ENV"
       - name: Clone Mesa and AOSP libva
@@ -198,7 +325,14 @@ jobs:
       - name: Attempt Android VA build
         run: |
           chmod +x tools/hwdecode/build-vaapi-android.sh
-          tools/hwdecode/build-vaapi-android.sh build/mesa build/libva-src build/vaapi-android
+          set +e
+          tools/hwdecode/build-vaapi-android.sh build/mesa build/libva-src build/vaapi-android 2>&1 | tee /tmp/androidva.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            echo "::warning::ANDROIDVA: best-effort Bionic VA build failed (rc=$rc); Android remains on software decode."
+            grep -E 'error:|ERROR|FAILED|not found' /tmp/androidva.log | head -n 5 | while read -r line; do echo "::error::ANDROIDVA: $line"; done
+            tail -n 5 /tmp/androidva.log | while read -r line; do echo "::error::ANDROIDVA-TAIL: $line"; done
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: mesa-vaapi-android
@@ -214,6 +348,11 @@ jobs:
     name: Android TV package (.pkg)
     needs: [checks, firmware]
     runs-on: ubuntu-24.04
+    # Consumed by `release`. Empty (not "true") whenever packaging was
+    # skipped, which keeps the release job from ever running without a
+    # real .pkg to publish.
+    outputs:
+      pkg_built: ${{ steps.pkgcheck.outputs.built }}
     env:
       # Direct-download URL for the pinned 1.1 base package. Default is
       # the MediaFire page from docs/DOWNLOAD.md; if that page does not
@@ -242,9 +381,11 @@ jobs:
           [ -n "$asset" ] && [ "$asset" != "null" ] || { echo "FAIL: no toolchain archive asset found on latest OpenOrbis release"; exit 1; }
           echo "Toolchain asset: $asset"
           curl -fsSL -o build/toolchain/pkg.tar.gz "$asset"
-          cp build/toolchain/pkg.tar.gz build/toolchain/pkg.zip
-          unzip -q build/toolchain/pkg.zip -d build/toolchain/unpacked || tar -xf build/toolchain/pkg.zip -C build/toolchain/unpacked
+          mkdir -p build/toolchain/unpacked
+          tar -xzf build/toolchain/pkg.tar.gz -C build/toolchain/unpacked
           find build/toolchain -name PkgTool.Core -o -name create-fself | head
+          find build/toolchain -name PkgTool.Core | grep -q . || { echo "FAIL: PkgTool.Core missing after extraction"; ls -R build/toolchain/unpacked | head -n 100; exit 1; }
+          find build/toolchain -name create-fself | grep -q . || { echo "FAIL: create-fself missing after extraction"; ls -R build/toolchain/unpacked | head -n 100; exit 1; }
       - name: Clone pinned helper dependencies
         run: |
           mkdir -p build/deps
@@ -254,48 +395,175 @@ jobs:
           git -C build/deps/payload-sdk checkout --detach b7326416c23ce14639e9180a24093bdc5eedb579
       - name: Download and verify base package
         run: |
-          curl -fsSL -o build/base.pkg "$PKG_URL"
-          if ! echo "$PKG_SHA256  build/base.pkg" | sha256sum -c - >/dev/null 2>&1; then
-            echo "Direct download did not match the pinned hash; if this is a MediaFire page, extracting the direct link and retrying (hash still enforced)..."
-            direct=$(grep -oE 'https://download[0-9]*\.mediafire\.com/[^" ]+' build/base.pkg | head -1 || true)
-            [ -n "$direct" ] || direct=$(grep -oE 'https://[^" ]*\.mediafire\.com/[^" ]+' build/base.pkg | head -1 || true)
-            if [ -n "$direct" ]; then
-              echo "Direct link found, downloading..."
-              curl -fsSL -o build/base.pkg "$direct"
-            fi
+          UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+          touch /tmp/mf.cookies
+          diag() { echo "::error::PKGDL: $*"; }
+          DEFAULT_MF="https://www.mediafire.com/file/5d0fd8diux8xvii/Android-TV-for-PS4-1.1-b132.pkg/file"
+          EXP_SHA="$PKG_SHA256"; EXP_SIZE="$PKG_SIZE"
+          direct=""
+          case "$PKG_URL" in
+            *mediafire.com/file/*)
+              code=$(curl -sSL -A "$UA" -c /tmp/mf.cookies -o /tmp/mf.html -w "%{http_code}" "$PKG_URL" || echo CURLERR)
+              diag "mediafire page http=$code bytes=$(stat -c %s /tmp/mf.html 2>/dev/null || echo none)"
+              direct=$(grep -oE 'https://download[0-9]+\.mediafire\.com/[^"<> ]+' /tmp/mf.html | head -1 || true)
+              if [ -z "$direct" ]; then
+                direct=$(grep -oE 'https://[a-z0-9.-]*mediafire\.com/[^"<> ]+\.pkg' /tmp/mf.html | head -1 || true)
+              fi
+              ;;
+            *)
+              direct="$PKG_URL"
+              ;;
+          esac
+          # The 3.12 GiB base image is only published on MediaFire (GitHub caps
+          # release assets at 2 GiB), and MediaFire answers 403 to hosted runners.
+          # Try the public links API as well, then stop honestly instead of
+          # substituting a different base: upstream v1.0 has no mt7668-wifi.tar.gz
+          # or bzImage-baikal and none of the pinned v1.1 asset hashes.
+          if [ -z "$direct" ] && [ "$PKG_URL" = "$DEFAULT_MF" ]; then
+            for api in "https://www.mediafire.com/api/1.5/file/get_links.php?quick_key=5d0fd8diux8xvii&link_type=direct&response_format=json" \
+                       "https://www.mediafire.com/api/file/get_links.php?quick_key=5d0fd8diux8xvii&link_type=direct&response_format=json"; do
+              api_code=$(curl -sSL -A "$UA" -o /tmp/mf.json -w "%{http_code}" "$api" || echo CURLERR)
+              direct=$(grep -oE '"direct_download":"[^"]*"' /tmp/mf.json 2>/dev/null | head -1 | sed -e 's/.*"https:/https:/' -e 's|\\/|/|g' -e 's/"$//' || true)
+              diag "links api http=$api_code direct=$([ -n "$direct" ] && echo yes || echo no)"
+              [ -n "$direct" ] && break
+            done
           fi
+          if [ -z "$direct" ]; then
+            if [ "$PKG_URL" = "$DEFAULT_MF" ]; then
+              diag "base image not reachable from this runner (MediaFire 403); set vars.PKG_URL to a direct mirror to build a .pkg here"
+              echo "BASE_UNAVAILABLE=1" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            diag "FAIL: no direct link extracted and PKG_URL is custom (set vars.PKG_URL to a direct download URL)"
+            exit 1
+          fi
+          diag "downloading direct link: $direct"
+          curl -fL --retry 3 --retry-delay 5 -A "$UA" -b /tmp/mf.cookies -o build/base.pkg "$direct" || { diag "FAIL: direct download failed"; exit 1; }
           size=$(stat -c %s build/base.pkg)
-          [ "$size" = "$PKG_SIZE" ] || { echo "FAIL: base pkg size $size != $PKG_SIZE (set vars.PKG_URL to a direct download URL)"; exit 1; }
-          echo "$PKG_SHA256  build/base.pkg" | sha256sum -c -
-      - name: Extract assets with PkgTool.Core
+          [ "$size" = "$EXP_SIZE" ] || { diag "FAIL: size $size != $EXP_SIZE sha=$(sha256sum build/base.pkg | cut -d' ' -f1)"; exit 1; }
+          echo "$EXP_SHA  build/base.pkg" | sha256sum -c -
+      - name: Provide OpenSSL 1.1 for PkgTool.Core (.NET self-contained apphost)
+        if: env.BASE_UNAVAILABLE != '1'
+        continue-on-error: true
         run: |
-          PKGTOOL=$(find build/toolchain -name PkgTool.Core | head -1)
-          [ -n "$PKGTOOL" ] || { echo "FAIL: PkgTool.Core not found in toolchain"; exit 1; }
-          chmod +x "$PKGTOOL" || true
-          DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 "$PKGTOOL" pkg_extract build/base.pkg build/extracted
+          if ldconfig -p | grep -q 'libssl\.so\.1\.1'; then
+            echo "libssl1.1 already present"; exit 0
+          fi
+          # PkgTool.Core 0.2.231 bundles a .NET runtime that aborts with
+          # "No usable version of libssl was found" on Ubuntu 24.04 (libssl3 only).
+          sudo add-apt-repository -y "deb http://security.ubuntu.com/ubuntu focal-security main" >/dev/null 2>&1 || true
+          sudo apt-get update -o Acquire::Retries=3 >/dev/null 2>&1 || true
+          sudo apt-get install -y --no-install-recommends libssl1.1 >/dev/null 2>&1 && \
+            { echo "::notice::PKGTOOL: libssl1.1 installed from focal-security"; exit 0; } || true
+          for base in https://security.ubuntu.com/ubuntu/pool/main/o/openssl \
+                      https://archive.ubuntu.com/ubuntu/pool/main/o/openssl; do
+            deb=$(curl -fsSL --max-time 60 "$base/" 2>/dev/null | grep -o 'libssl1\.1_[0-9][^"]*_amd64\.deb' | sort -u | tail -1) || true
+            [ -n "${deb:-}" ] || continue
+            if curl -fsSL --max-time 120 -o /tmp/libssl11.deb "$base/$deb" && sudo dpkg -i /tmp/libssl11.deb >/dev/null 2>&1; then
+              echo "::notice::PKGTOOL: installed $deb"; exit 0
+            fi
+          done
+          echo "::warning::PKGTOOL: could not install libssl1.1; the bundled PkgTool.Core may abort"
+      - name: Extract assets with PkgTool.Core
+        if: env.BASE_UNAVAILABLE != '1'
+        run: |
+          set -uo pipefail
+          note() { echo "::error::PKGTOOL: $*"; }
+          export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 DOTNET_ROLL_FORWARD=Major
+          file build/base.pkg || true
+          ls -l build/base.pkg
+          # Candidate 1: whatever the OpenOrbis tarball shipped (layout varies:
+          # self-contained apphost, framework-dependent apphost, or a folder).
+          find build/toolchain -name 'PkgTool.Core*' | head -n 20 > /tmp/cands.txt
+          while IFS= read -r l; do note "toolchain candidate: $l"; done < /tmp/cands.txt
+          # Candidate 2: LibOrbisPkg publishes a linux-x64 zip; fetch it as a
+          # fallback so a packaging quirk upstream cannot block the release.
+          mkdir -p build/pkgtool
+          if curl -fsSL -o /tmp/pkgtool.zip \
+               "https://github.com/maxton/LibOrbisPkg/releases/latest/download/PkgTool.Core-linux-x64-0.2.231.zip"; then
+            unzip -o -q /tmp/pkgtool.zip -d build/pkgtool && find build/pkgtool -maxdepth 2 | head -n 20 | while IFS= read -r l; do note "liborbispkg candidate: $l"; done
+          else
+            note "LibOrbisPkg fallback download unavailable"
+          fi
+          chmod -R +x build/pkgtool build/toolchain 2>/dev/null || true
+
+          # Build a list of runnable candidates (files only; a directory named
+          # PkgTool.Core would exec as 126, which is the bug this guards against).
+          # Native Linux hosts first (LibOrbisPkg's own build, then the OpenOrbis
+          # copy); the Windows managed dll is only a last resort because its
+          # runtimeconfig assumes a Windows desktop runtime.
+          cands=()
+          while IFS= read -r p; do cands+=("$p"); done < <(find build/toolchain build/pkgtool -type f \( -name 'PkgTool.Core' -o -name 'PkgTool.Core.dll' \) | grep -v '/windows/' | sort -u)
+          while IFS= read -r p; do cands+=("$p"); done < <(find build/toolchain build/pkgtool -type f -name 'PkgTool.Core.dll' | grep '/windows/' | sort -u || true)
+          [ ${#cands[@]} -gt 0 ] || { note "no PkgTool.Core file found anywhere"; find build -maxdepth 3 | head -n 40 | while IFS= read -r l; do note "tree: $l"; done; exit 1; }
+
+          extract() {
+            local pt="$1" rc=0 dll
+            echo "--- trying $pt"
+            if [ "${pt##*.}" = dll ]; then
+              dotnet "$pt" pkg_extract build/base.pkg build/extracted > /tmp/pkgtool.log 2>&1 || rc=$?
+            else
+              "$pt" pkg_extract build/base.pkg build/extracted > /tmp/pkgtool.log 2>&1 || rc=$?
+              dll="$(dirname "$pt")/PkgTool.Core.dll"
+              if [ $rc -ne 0 ] && [ -f "$dll" ] && command -v dotnet >/dev/null 2>&1; then
+                echo "--- apphost failed ($rc); retrying via dotnet $dll"
+                dotnet "$dll" pkg_extract build/base.pkg build/extracted > /tmp/pkgtool.log 2>&1 || rc=$?
+              fi
+            fi
+            if [ $rc -ne 0 ]; then
+              note "$pt failed rc=$rc; output: $(head -n 3 /tmp/pkgtool.log 2>/dev/null | tr '\\n' ' ' | cut -c1-300)"
+              return $rc
+            fi
+            echo "--- $pt OK"
+            return 0
+          }
+
+          ok=0
+          for pt in "${cands[@]}"; do
+            rm -rf build/extracted
+            if extract "$pt"; then ok=1; echo "::notice::PKGTOOL: used $pt"; break; fi
+          done
+          [ $ok -eq 1 ] || { note "every PkgTool.Core candidate failed"; exit 1; }
+
+          head -n 3 /tmp/pkgtool.log
           ASSETS=$(dirname "$(find build/extracted -name system.sfs | head -1)")
-          [ -n "$ASSETS" ] && [ -f "$ASSETS/bzImage" ] || { echo "FAIL: extracted assets not found"; exit 1; }
+          [ -n "$ASSETS" ] && [ -f "$ASSETS/bzImage" ] || { note "extracted assets not found (no bzImage beside system.sfs)"; find build/extracted -maxdepth 4 | head -n 30 | while IFS= read -r l; do note "tree: $l"; done; exit 1; }
           echo "ASSETS=$ASSETS" >> "$GITHUB_ENV"
           ls "$ASSETS"
       - name: Assemble runtime additions (firmware + base files)
+        if: env.BASE_UNAVAILABLE != '1'
         run: |
           chmod +x tools/hwdecode/fetch-firmware.sh
           mkdir -p build/additions
-          tools/hwdecode/fetch-firmware.sh build/additions
-          python3 tools/hwdecode/prepare-additions.py --assets "$ASSETS" --out build/additions
+          echo "ASSETS dir: $ASSETS"
+          ls -l "$ASSETS" | head -n 20 | while IFS= read -r l; do echo "::notice::ASSETS: $l"; done
+          if ! tools/hwdecode/fetch-firmware.sh build/additions > /tmp/add-fw.log 2>&1; then
+            echo "::error::ADDITIONS: public firmware fetch/verify failed"
+            tail -n 4 /tmp/add-fw.log | while IFS= read -r l; do echo "::error::ADDITIONS: $l"; done
+            exit 1
+          fi
+          if ! python3 tools/hwdecode/prepare-additions.py --assets "$ASSETS" --out build/additions > /tmp/add.log 2>&1; then
+            echo "::error::ADDITIONS: prepare-additions.py failed"
+            tail -n 6 /tmp/add.log | while IFS= read -r l; do echo "::error::ADDITIONS: $l"; done
+            exit 1
+          fi
+          tail -n 4 /tmp/add.log | while IFS= read -r l; do echo "::notice::ADDITIONS: $l"; done
       - name: Repack runtime with UVD diagnostics + firmware
+        if: env.BASE_UNAVAILABLE != '1'
         run: |
           python3 releases/release-1.0/repack-runtime.py \
             --assets "$ASSETS" \
             --output build/runtime/assets \
             --additions build/additions
       - name: Use test kernel when available
+        if: env.BASE_UNAVAILABLE != '1'
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           name: kernel-test
           path: build/kernel-test
       - name: Swap in test kernel bzImage if present
+        if: env.BASE_UNAVAILABLE != '1'
         run: |
           if [ -f build/kernel-test/bzImage ]; then
             cp build/kernel-test/bzImage build/runtime/assets/bzImage
@@ -304,6 +572,7 @@ jobs:
             echo "No test kernel artifact; keeping pinned base bzImage."
           fi
       - name: Prepare build inputs
+        if: env.BASE_UNAVAILABLE != '1'
         run: |
           SDK=$(dirname "$(find build/toolchain -name create-fself | head -1)/..")
           [ -n "$SDK" ] || { echo "FAIL: OpenOrbis SDK not found"; exit 1; }
@@ -315,6 +584,7 @@ jobs:
             --payload-sdk build/deps/payload-sdk \
             --output build/prepared
       - name: Build .pkg (docs/BUILD.md)
+        if: env.BASE_UNAVAILABLE != '1'
         run: |
           python3 releases/release-1.0/build-release.py \
             --sdk "$SDK" \
@@ -327,11 +597,19 @@ jobs:
             --build build/package \
             --output build/dist
       - name: Fail if no .pkg produced
+        id: pkgcheck
+        if: env.BASE_UNAVAILABLE != '1'
         run: |
           ls -l build/dist/ || true
           compgen -G "build/dist/*.pkg" > /dev/null || { echo "FAIL: no .pkg produced in build/dist"; exit 1; }
+          PKG=$(compgen -G "build/dist/*.pkg" | head -1)
+          size=$(stat -c %s "$PKG")
+          # A truncated or placeholder file must never reach the release job.
+          [ "$size" -ge 1000000000 ] || { echo "::error::PKG: $PKG is only $size bytes; refusing to treat it as a build"; exit 1; }
           sha256sum build/dist/*.pkg | tee build/dist/SHA256SUMS.txt
+          echo "built=true" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
+        if: env.BASE_UNAVAILABLE != '1'
         with:
           name: Android-TV-for-PS4-pkg
           path: |
@@ -341,6 +619,22 @@ jobs:
             build/dist/validation.txt
           if-no-files-found: error
           retention-days: 90
+      - name: Report unavailable base image
+        if: env.BASE_UNAVAILABLE == '1'
+        run: |
+          echo "::warning::PKGDL: base image not fetchable from this runner, so no .pkg was built in this run. Kernel, UVD firmware and host Mesa VA artifacts are still valid. Set repository variable PKG_URL to a direct mirror of Android-TV-for-PS4-1.1-b132.pkg ($PKG_SIZE bytes, SHA256 $PKG_SHA256) or build locally per docs/BUILD.md."
+          {
+            echo "## Package build blocked (base image unavailable)"
+            echo
+            echo "MediaFire returns HTTP 403 to GitHub-hosted runners, and no other"
+            echo "public host carries the 3.12 GiB base image."
+            echo
+            echo "To build the \`.pkg\` in CI, set the repository variable \`PKG_URL\`"
+            echo "to a direct download URL. Required: $PKG_SIZE bytes,"
+            echo "SHA256 \`$PKG_SHA256\`."
+            echo
+            echo "Otherwise build locally: docs/BUILD.md."
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload logs on failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -357,7 +651,10 @@ jobs:
     # Kernel artifact is attached when available; a kernel-source
     # outage must not block publishing the .pkg built from pinned assets.
     needs: [package]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Runs only on main AND only when the package job actually produced a
+    # verified .pkg. With BASE_UNAVAILABLE set, pkg_built is empty, so this
+    # job is skipped: no release, no tag, no artifacts.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.package.outputs.pkg_built == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -367,6 +664,14 @@ jobs:
         with:
           name: Android-TV-for-PS4-pkg
           path: build/dist
+      - name: Verify the .pkg before publishing
+        run: |
+          PKG=$(find build/dist -name '*.pkg' | head -1)
+          [ -n "$PKG" ] || { echo "::error::RELEASE: no .pkg artifact; refusing to publish"; exit 1; }
+          size=$(stat -c %s "$PKG")
+          echo "Releasing $PKG ($size bytes)"
+          [ "$size" -ge 1000000000 ] || { echo "::error::RELEASE: $PKG is only $size bytes; refusing to publish"; exit 1; }
+          echo "RELEASE_PKG=$PKG" >> "$GITHUB_ENV"
       - name: Split .pkg for GitHub's 2 GiB asset limit
         run: |
           mkdir -p build/release
