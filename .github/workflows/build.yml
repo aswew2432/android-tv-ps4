@@ -238,10 +238,11 @@ jobs:
         run: |
           mkdir -p build/toolchain
           asset=$(gh api repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest \
-            --jq '[.assets[] | select(.name | test("\\.(tar\\.gz|tar\\.xz|zip)$"))][0].url')
+            --jq '[.assets[] | select(.name | test("\\.(tar\\.gz|tar\\.xz|zip)$"))][0].browser_download_url')
           [ -n "$asset" ] && [ "$asset" != "null" ] || { echo "FAIL: no toolchain archive asset found on latest OpenOrbis release"; exit 1; }
           echo "Toolchain asset: $asset"
-          curl -fsSL -H "Accept: application/octet-stream" -o build/toolchain/pkg.zip "$asset"
+          curl -fsSL -o build/toolchain/pkg.tar.gz "$asset"
+          cp build/toolchain/pkg.tar.gz build/toolchain/pkg.zip
           unzip -q build/toolchain/pkg.zip -d build/toolchain/unpacked || tar -xf build/toolchain/pkg.zip -C build/toolchain/unpacked
           find build/toolchain -name PkgTool.Core -o -name create-fself | head
       - name: Clone pinned helper dependencies
